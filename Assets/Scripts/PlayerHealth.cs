@@ -121,6 +121,21 @@ public class PlayerHealth : NetworkBehaviour, IDamageable
     // O host vê este jogador com atraso, por isso é o próprio jogador que decide se um golpe o apanhou
     // (ver ZombieAI.ResolveHit). Fluxo: servidor -> dono (ZombieAttackRpc) -> servidor (ConfirmZombieHitRpc).
 
+    /// <summary>Arma de melee com que este jogador está a bloquear (só no dono; definida pela WeaponMelee).</summary>
+    [System.NonSerialized] public WeaponMelee ActiveBlocker;
+
+    /// <summary>
+    /// Só no dono: um golpe de melee vem de 'attackerPos'. Diz que fração do dano passa pelo bloqueio
+    /// (1 = sem bloqueio) e se foi um parry.
+    /// </summary>
+    public void EvaluateIncomingMelee(Vector3 attackerPos, out float damageMultiplier, out bool parried)
+    {
+        damageMultiplier = 1f;
+        parried = false;
+        if (ActiveBlocker == null || !ActiveBlocker.isActiveAndEnabled) return;
+        ActiveBlocker.EvaluateBlock(attackerPos, out damageMultiplier, out parried);
+    }
+
     /// <summary>Só no servidor: avisa o dono deste jogador de que o zombie o tentou atingir.</summary>
     public void SendZombieAttack(NetworkObject zombie, int attackId, float range)
     {
@@ -139,18 +154,20 @@ public class PlayerHealth : NetworkBehaviour, IDamageable
         d.y = 0f;
         if (d.magnitude > range) return; // no ecrã dele, fugiu a tempo
 
-        ConfirmZombieHitRpc(zombieRef, attackId);
+        EvaluateIncomingMelee(zombie.transform.position, out float blockMultiplier, out bool parried);
+        ConfirmZombieHitRpc(zombieRef, attackId, blockMultiplier, parried);
     }
 
     [Rpc(SendTo.Server)]
-    private void ConfirmZombieHitRpc(NetworkObjectReference zombieRef, int attackId, RpcParams rpcParams = default)
+    private void ConfirmZombieHitRpc(NetworkObjectReference zombieRef, int attackId, float blockMultiplier, bool parried,
+                                     RpcParams rpcParams = default)
     {
         if (rpcParams.Receive.SenderClientId != OwnerClientId) return; // só o próprio jogador confirma
         if (!zombieRef.TryGet(out NetworkObject zombie)) return;      // o zombie morreu entretanto
 
         ZombieAI ai = zombie.GetComponent<ZombieAI>();
         if (ai == null) ai = zombie.GetComponentInChildren<ZombieAI>();
-        if (ai != null) ai.ServerConfirmHit(this, attackId);
+        if (ai != null) ai.ServerConfirmHit(this, attackId, Mathf.Clamp01(blockMultiplier), parried);
     }
 
     public void TakeDamage(DamageInfo info)

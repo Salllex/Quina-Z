@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using System.Linq;
 using System.Reflection;
 
@@ -33,6 +34,21 @@ public abstract class Weapon : NetworkBehaviour
     [Tooltip("Layers (by name) that shots always pass through, e.g. ragdoll corpses and players. " +
              "Names of layers that don't exist are skipped.")]
     public string[] alwaysIgnoreLayers = { "Corpse", "Player" };
+
+    [Header("Empurrão (tecla V, com qualquer arma)")]
+    [Tooltip("Empurra e atordoa os zombies à frente, para abrir espaço quando se está cercado. Não afeta camelos.")]
+    public bool shoveEnabled = true;
+    public Key shoveKey = Key.V;
+    public float shoveRange = 2.2f;
+    [Tooltip("Ângulo (graus) à frente da mira.")]
+    public float shoveAngle = 100f;
+    public float shoveCooldown = 2.5f;
+    [Tooltip("Segundos que os zombies empurrados ficam atordoados.")]
+    public float shoveStun = 0.7f;
+    [Tooltip("Metros que os zombies são empurrados.")]
+    public float shovePushDistance = 1.5f;
+    [Tooltip("Opcional. Som do empurrão (só para quem empurra).")]
+    public AudioClip shoveSound;
 
     [Header("Debug")]
     [Tooltip("Draw shots as lines for half a second: yellow = aim to max range, red = until it hit something, " +
@@ -198,7 +214,82 @@ public abstract class Weapon : NetworkBehaviour
         if (IsSpawned && !IsOwner) return; // only the owning player controls this weapon
         if (PerkMenu.IsOpen || PauseMenu.IsOpen || ChatBox.IsTyping) return; // menu de perks / menu ESC aberto: nada de disparar
         SyncEmptyParameter();
+
+        var keyboard = Keyboard.current;
+        if (shoveEnabled && keyboard != null && keyboard[shoveKey].wasPressedThisFrame && !IsBusy
+            && Time.time >= nextShoveTime)
+        {
+            DoShove();
+            return;
+        }
+
         Tick();
+    }
+
+    // ---------------------------------------------------------------- Empurrão
+    private float nextShoveTime;
+    private int shoveCounter;
+    private int serverShoveId = -1;
+    private float serverNextShoveTime;
+    private int serverShoveTargets;
+    private static readonly Collider[] shoveBuffer = new Collider[64];
+    private readonly HashSet<ZombieAI> shoveFound = new HashSet<ZombieAI>();
+
+    /// <summary>No dono: encontra os zombies à frente (como este jogador os vê) e pede ao servidor para os empurrar.</summary>
+    private void DoShove()
+    {
+        nextShoveTime = Time.time + shoveCooldown;
+        if (audioSource != null && shoveSound != null) audioSource.PlayOneShot(shoveSound);
+
+        int shoveId = ++shoveCounter;
+        Vector3 origin = aimOrigin.position;
+        Vector3 forward = aimOrigin.forward; forward.y = 0f;
+
+        shoveFound.Clear();
+        int count = Physics.OverlapSphereNonAlloc(origin, shoveRange, shoveBuffer, Physics.AllLayers, QueryTriggerInteraction.Ignore);
+        for (int i = 0; i < count; i++)
+        {
+            ZombieAI ai = shoveBuffer[i].GetComponentInParent<ZombieAI>();
+            if (ai == null || shoveFound.Contains(ai)) continue;
+
+            Vector3 to = ai.transform.position - origin; to.y = 0f;
+            if (to.sqrMagnitude > 0.0001f && Vector3.Angle(forward, to) > shoveAngle * 0.5f) continue;
+            shoveFound.Add(ai);
+        }
+
+        foreach (ZombieAI ai in shoveFound)
+        {
+            if (RunsOnServer) ServerShove(ai, shoveId);
+            else if (ai.IsSpawned) ShoveServerRpc(ai.NetworkObject, shoveId);
+        }
+    }
+
+    [Rpc(SendTo.Server)]
+    private void ShoveServerRpc(NetworkObjectReference zombieRef, int shoveId, RpcParams rpcParams = default)
+    {
+        if (rpcParams.Receive.SenderClientId != OwnerClientId) return;
+        if (!zombieRef.TryGet(out NetworkObject zombieObj)) return;
+
+        ZombieAI ai = zombieObj.GetComponent<ZombieAI>();
+        if (ai != null) ServerShove(ai, shoveId);
+    }
+
+    private void ServerShove(ZombieAI ai, int shoveId)
+    {
+        // Cada empurrão pode apanhar vários zombies, mas não há empurrões mais depressa do que o cooldown (com folga)
+        if (shoveId != serverShoveId)
+        {
+            if (shoveId < serverShoveId || Time.time < serverNextShoveTime) return;
+            serverShoveId = shoveId;
+            serverNextShoveTime = Time.time + shoveCooldown * 0.5f;
+            serverShoveTargets = 0;
+        }
+        if (++serverShoveTargets > 8) return;
+
+        Vector3 away = ai.transform.position - AttackerPosition; away.y = 0f;
+        if (away.magnitude > shoveRange + 3f) return; // folga para o atraso da rede
+
+        ai.ServerStun(shoveStun, away.sqrMagnitude > 0.0001f ? away.normalized * shovePushDistance : Vector3.zero);
     }
 
     /// <summary>True while nothing is loaded. Drives the Animator's Empty bool and the empty draw animation.</summary>
