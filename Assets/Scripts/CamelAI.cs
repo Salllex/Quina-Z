@@ -454,6 +454,17 @@ public class CamelAI : ZombieAI
     // ---- Utilitarios
 
     /// <summary>False se o ponto esta num piso diferente (demasiado acima ou abaixo do camelo).</summary>
+    // A charge não se bloqueia; a cabeçada sim, e um parry deixa o camelo atordoado (e vulnerável)
+    protected override bool CanBeBlocked(int tag) => tag != ChargeHitTag;
+
+    protected override void OnParried(PlayerHealth by)
+    {
+        if (mode == Mode.Attacking || mode == Mode.Chase) StartStun();
+    }
+
+    // Pesado demais para ser empurrado ou atordoado por golpes e empurrões
+    public override void ServerStun(float seconds, Vector3 push) { }
+
     protected override bool AcceptConfirmedHit(PlayerHealth player, int tag)
     {
         if (tag != ChargeHitTag) return true;
