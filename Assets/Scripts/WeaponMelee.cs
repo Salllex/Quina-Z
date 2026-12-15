@@ -17,6 +17,14 @@ using UnityEngine.InputSystem;
 ///   Antes, o cliente mandava os raios e o host fazia o raycast contra as posições DELE dos zombies, que chegam
 ///   com atraso: no ecrã do cliente acertava, no host falhava. Num co-op PvE a batota não é uma preocupação,
 ///   por isso esta troca compensa.
+///
+/// Profundidade (configurável no MeleeData):
+///   - Ataque pesado: segurar o botão esquerdo e largar. Mais dano e alcance, varre vários alvos e atordoa,
+///     mas é mais lento. Com isto ligado, o ataque normal sai ao largar o botão.
+///   - Bloquear (botão direito): reduz o dano dos golpes de zombies vindos da frente. Começar a bloquear
+///     mesmo antes do golpe é um parry: dano 0 e o zombie fica atordoado.
+///   - Posições do modelo (puxar atrás ao carregar, baixar ao bloquear) são feitas por código, porque não há
+///     animações para isso: afina-as em "Poses" ou desliga-as.
 /// </summary>
 public class WeaponMelee : Weapon
 {
@@ -28,11 +36,36 @@ public class WeaponMelee : Weapon
              "por isso aceita hits um pouco para lá do alcance da arma.")]
     public float serverRangeSlack = 3f;
 
+    [Header("Poses (sem animações próprias)")]
+    [Tooltip("Mexe o modelo da arma por código ao carregar o golpe pesado e ao bloquear. Só no ecrã de quem a usa.")]
+    public bool proceduralPoses = true;
+    [Tooltip("Objeto que se mexe (não pode ser animado). Vazio = cria um pivot por cima do objeto do Animator, " +
+             "para as poses nunca lutarem com as animações.")]
+    public Transform poseRoot;
+    public Vector3 chargePoseOffset = new Vector3(0.03f, -0.02f, -0.08f);
+    public Vector3 chargePoseEuler = new Vector3(-8f, 0f, 6f);
+    public Vector3 blockPoseOffset = new Vector3(-0.08f, -0.03f, 0.02f);
+    public Vector3 blockPoseEuler = new Vector3(0f, 0f, 55f);
+    [Tooltip("Rapidez com que entra e sai das poses.")]
+    public float poseSpeed = 14f;
+
     public override WeaponData BaseData => data;
 
     private float nextAttackTime;
     private bool isSwinging;
     private int swingCounter;
+
+    // Ataque pesado e bloqueio (no dono)
+    private bool charging;
+    private float chargeStartedAt;
+    public bool IsBlocking { get; private set; }
+    private float blockStartedAt;
+    private PlayerHealth ownerHealth;
+
+    // Poses
+    private Transform posePivot;
+    private bool posePivotFailed;
+    private float chargeBlend, blockBlend;
 
     // Só no dono: o que este golpe já acertou
     private readonly HashSet<IDamageable> localHitThisSwing = new HashSet<IDamageable>();
@@ -41,12 +74,24 @@ public class WeaponMelee : Weapon
 
     // Só no servidor: validação dos hits que os clientes reportam
     private int serverSwingId = -1;
+    private bool serverSwingHeavy;
     private readonly HashSet<IDamageable> serverHitThisSwing = new HashSet<IDamageable>();
 
     protected override void ResetState()
     {
         isSwinging = false;
+        charging = false;
+        StopBlocking();
+        if (animator != null) animator.speed = 1f;
+        chargeBlend = blockBlend = 0f;
+        ApplyPose();
     }
+
+    private bool HeavyEnabled => data.heavyAttackEnabled && !data.holdToAttack;
+
+    // Alcance, dano e limite de alvos de um golpe normal ou pesado
+    private float SwingRange(bool heavy) => data.range * (heavy ? data.heavyRangeMultiplier : 1f);
+    private int SwingMaxTargets(bool heavy) => heavy ? data.heavyMaxTargets : data.maxTargetsPerSwing;
 
     public override string GetAmmoText() => ""; // melee has no ammo
 
@@ -55,21 +100,161 @@ public class WeaponMelee : Weapon
         var mouse = Mouse.current;
         if (mouse == null) return;
 
-        bool wantsAttack = data.holdToAttack
-            ? mouse.leftButton.isPressed
-            : mouse.leftButton.wasPressedThisFrame;
+        // ---- Bloquear (botão direito): enquanto bloqueia não ataca
+        bool wantsBlock = data.blockEnabled && mouse.rightButton.isPressed && !IsBusy && !isSwinging;
+        if (wantsBlock && !IsBlocking) StartBlocking();
+        else if (!wantsBlock && IsBlocking) StopBlocking();
+        if (IsBlocking)
+        {
+            charging = false;
+            return;
+        }
 
-        if (IsBusy || !wantsAttack) return;
-        if (isSwinging || Time.time < nextAttackTime) return;
+        if (IsBusy || isSwinging || Time.time < nextAttackTime)
+        {
+            charging = false;
+            return;
+        }
 
-        StartCoroutine(SwingRoutine());
+        // ---- Sem ataque pesado: como antes (ao carregar, ou a segurar com Hold To Attack)
+        if (!HeavyEnabled)
+        {
+            bool wantsAttack = data.holdToAttack ? mouse.leftButton.isPressed : mouse.leftButton.wasPressedThisFrame;
+            if (wantsAttack) StartCoroutine(SwingRoutine(false));
+            return;
+        }
+
+        // ---- Com ataque pesado: carregar começa a "carregar", largar decide normal ou pesado
+        if (mouse.leftButton.wasPressedThisFrame)
+        {
+            charging = true;
+            chargeStartedAt = Time.time;
+        }
+        else if (charging && !mouse.leftButton.isPressed)
+        {
+            charging = false;
+            bool heavy = Time.time - chargeStartedAt >= data.heavyHoldTime;
+            StartCoroutine(SwingRoutine(heavy));
+        }
     }
 
+    // ---------------------------------------------------------------- Bloquear e parry (dono)
+    private void StartBlocking()
+    {
+        IsBlocking = true;
+        blockStartedAt = Time.time;
+        if (ownerHealth == null) ownerHealth = GetComponentInParent<PlayerHealth>(true);
+        if (ownerHealth != null) ownerHealth.ActiveBlocker = this;
+    }
+
+    private void StopBlocking()
+    {
+        IsBlocking = false;
+        if (ownerHealth != null && ownerHealth.ActiveBlocker == this) ownerHealth.ActiveBlocker = null;
+    }
+
+    /// <summary>
+    /// No dono: um golpe vem de 'attackerPos'. Bloqueia se vier da frente; se o bloqueio começou há menos
+    /// de parryWindow segundos, é um parry (dano 0). Chamado por PlayerHealth.EvaluateIncomingMelee.
+    /// </summary>
+    public void EvaluateBlock(Vector3 attackerPos, out float damageMultiplier, out bool parried)
+    {
+        damageMultiplier = 1f;
+        parried = false;
+        if (!IsBlocking || data == null || aimOrigin == null) return;
+
+        Vector3 forward = aimOrigin.forward; forward.y = 0f;
+        Vector3 toAttacker = attackerPos - aimOrigin.position; toAttacker.y = 0f;
+        if (forward.sqrMagnitude < 0.0001f || toAttacker.sqrMagnitude < 0.0001f) return;
+        if (Vector3.Angle(forward, toAttacker) > data.blockAngle * 0.5f) return; // veio de lado ou de trás
+
+        if (Time.time - blockStartedAt <= data.parryWindow)
+        {
+            parried = true;
+            damageMultiplier = 0f;
+            PlaySound(data.parrySound);
+        }
+        else
+        {
+            damageMultiplier = 1f - data.blockDamageReduction;
+            PlaySound(data.blockSound);
+        }
+    }
+
+    // ---------------------------------------------------------------- Poses (só no ecrã do dono)
+    private void LateUpdate()
+    {
+        if (!proceduralPoses || (IsSpawned && !IsOwner)) return;
+
+        float dt = Time.deltaTime * poseSpeed;
+        float chargeTarget = charging && HeavyEnabled
+            ? Mathf.Clamp01((Time.time - chargeStartedAt) / Mathf.Max(0.01f, data.heavyHoldTime)) : 0f;
+        chargeBlend = Mathf.Lerp(chargeBlend, chargeTarget, dt);
+        blockBlend = Mathf.Lerp(blockBlend, IsBlocking ? 1f : 0f, dt);
+        ApplyPose();
+    }
+
+    /// <summary>
+    /// Pivot que recebe as poses. Por defeito é um objeto novo, posto entre o modelo (Animator) e o pai dele,
+    /// na mesma posição: as animações continuam a mexer o modelo e as poses mexem só o pivot.
+    /// </summary>
+    private Transform GetPosePivot()
+    {
+        if (poseRoot != null) return poseRoot;
+        if (posePivot != null || posePivotFailed) return posePivot;
+
+        Transform model = animator != null ? animator.transform : null;
+        if (model == null || model == transform || model.parent == null)
+        {
+            // O Animator está na raiz da arma: não dá para pôr um pivot por cima sem mexer no objeto de rede
+            posePivotFailed = true;
+            Debug.LogWarning($"{name}: poses desligadas (o Animator está na raiz da arma). Atribui 'Pose Root' para as ligar.", this);
+            return null;
+        }
+
+        var pivot = new GameObject("PosePivot").transform;
+        pivot.SetParent(model.parent, false);
+        pivot.localPosition = model.localPosition;
+        pivot.localRotation = model.localRotation;
+        pivot.localScale = Vector3.one;
+        model.SetParent(pivot, true);
+        posePivot = pivot;
+        return posePivot;
+    }
+
+    private void ApplyPose()
+    {
+        if (!proceduralPoses || (IsSpawned && !IsOwner)) return;
+        if (chargeBlend < 0.0001f && blockBlend < 0.0001f && posePivot == null && poseRoot == null) return; // ainda nada a fazer
+
+        Transform pivot = GetPosePivot();
+        if (pivot == null) return;
+
+        // O pivot começou na pose do modelo; as poses são relativas a essa posição inicial
+        if (!pivotBaseCaptured)
+        {
+            pivotBasePos = pivot.localPosition;
+            pivotBaseRot = pivot.localRotation;
+            pivotBaseCaptured = true;
+        }
+
+        pivot.localPosition = pivotBasePos + chargePoseOffset * chargeBlend + blockPoseOffset * blockBlend;
+        pivot.localRotation = pivotBaseRot * Quaternion.Euler(chargePoseEuler * chargeBlend + blockPoseEuler * blockBlend);
+    }
+
+    private Vector3 pivotBasePos;
+    private Quaternion pivotBaseRot;
+    private bool pivotBaseCaptured;
+
     // ---------------------------------------------------------------- Golpe (corre no dono)
-    private IEnumerator SwingRoutine()
+    private IEnumerator SwingRoutine(bool heavy)
     {
         isSwinging = true;
         int swingId = ++swingCounter;
+
+        // O golpe pesado é mais lento: atraso, duração e animação esticados
+        float slow = heavy ? Mathf.Max(1f, data.heavySwingSlowdown) : 1f;
+        if (animator != null) animator.speed = 1f / slow;
 
         localHitThisSwing.Clear();
         localWallSoundPlayed = false;
@@ -80,45 +265,49 @@ public class WeaponMelee : Weapon
         RaiseFired();
 
         if (data.hitDelay > 0f)
-            yield return new WaitForSeconds(data.hitDelay);
+            yield return new WaitForSeconds(data.hitDelay * slow);
 
         float interval = Mathf.Max(0.01f, data.rayInterval);
         float elapsed = 0f;
 
         while (true)
         {
-            float t = data.swingDuration > 0f ? Mathf.Clamp01(elapsed / data.swingDuration) : 1f;
+            float duration = data.swingDuration * slow;
+            float t = duration > 0f ? Mathf.Clamp01(elapsed / duration) : 1f;
             float yaw = Mathf.Lerp(data.arcStartYaw, data.arcEndYaw, t);
             float pitch = Mathf.Lerp(data.arcStartPitch, data.arcEndPitch, t); // positive = down
 
             // Uses the camera's current rotation, so the arc follows where you're looking
             Vector3 dir = aimOrigin.rotation * Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward;
             Vector3 origin = aimOrigin.position;
-            Debug.DrawRay(origin, dir * data.range, Color.cyan, 0.5f);
+            Debug.DrawRay(origin, dir * SwingRange(heavy), heavy ? Color.magenta : Color.cyan, 0.5f);
 
-            LocalSwingRay(origin, dir, swingId);
+            LocalSwingRay(origin, dir, swingId, heavy);
 
-            if (localSwingStopped || elapsed >= data.swingDuration) break;
+            if (localSwingStopped || elapsed >= duration) break;
 
             yield return new WaitForSeconds(interval);
             elapsed += interval;
         }
 
-        nextAttackTime = Time.time + data.cooldown;
+        nextAttackTime = Time.time + data.cooldown * (heavy ? data.heavyCooldownMultiplier : 1f);
+        if (animator != null) animator.speed = 1f;
         isSwinging = false;
     }
 
     /// <summary>Um raio do golpe, contra o mundo tal como ESTE jogador o vê.</summary>
-    private void LocalSwingRay(Vector3 origin, Vector3 dir, int swingId)
+    private void LocalSwingRay(Vector3 origin, Vector3 dir, int swingId, bool heavy)
     {
-        if (data.maxTargetsPerSwing > 0 && localHitThisSwing.Count >= data.maxTargetsPerSwing) return;
+        int maxTargets = SwingMaxTargets(heavy);
+        if (maxTargets > 0 && localHitThisSwing.Count >= maxTargets) return;
+        float range = SwingRange(heavy);
 
         // The thick ray skips anything it starts inside of (e.g. standing right against a wall),
         // which let swings reach zombies behind it. A thin ray finds the wall reliably.
-        bool thinFound = TryGetHit(origin, dir, data.range, 0f, out RaycastHit thin);
+        bool thinFound = TryGetHit(origin, dir, range, 0f, out RaycastHit thin);
         bool wallInTheWay = thinFound && FindDamageable(thin.collider) == null;
 
-        bool found = TryGetHit(origin, dir, data.range, data.rayRadius, out RaycastHit hit);
+        bool found = TryGetHit(origin, dir, range, data.rayRadius, out RaycastHit hit);
 
         if (wallInTheWay && (!found || (FindDamageable(hit.collider) != null && hit.distance > thin.distance)))
         {
@@ -147,18 +336,18 @@ public class WeaponMelee : Weapon
         PlayHitSound(true, hit.point);
         RaiseHit(hit, true);
 
-        ReportHit(target, hit, dir, swingId);
+        ReportHit(target, hit, dir, swingId, heavy);
 
         if (data.stopSwingOnHit) StopSwing();
     }
 
     /// <summary>Envia o hit ao servidor (ou aplica-o já, se este PC for o servidor).</summary>
-    private void ReportHit(IDamageable target, RaycastHit hit, Vector3 dir, int swingId)
+    private void ReportHit(IDamageable target, RaycastHit hit, Vector3 dir, int swingId, bool heavy)
     {
         // Sem rede (cena de teste) ou host a atacar: aplica diretamente, com a mesma validação
         if (RunsOnServer)
         {
-            ServerApplyHit(target, hit.collider, hit.point, dir, swingId);
+            ServerApplyHit(target, hit.collider, hit.point, dir, swingId, heavy);
             return;
         }
 
@@ -166,13 +355,13 @@ public class WeaponMelee : Weapon
         NetworkObject netObj = FindNetworkObject(target);
         if (netObj == null) return;
 
-        MeleeHitServerRpc(netObj, hit.collider != null ? hit.collider.name : "", hit.point, dir, swingId);
+        MeleeHitServerRpc(netObj, hit.collider != null ? hit.collider.name : "", hit.point, dir, swingId, heavy);
     }
 
     // ---------------------------------------------------------------- Validação no servidor
     [Rpc(SendTo.Server)]
     private void MeleeHitServerRpc(NetworkObjectReference targetRef, string colliderName, Vector3 point,
-                                   Vector3 dir, int swingId, RpcParams rpcParams = default)
+                                   Vector3 dir, int swingId, bool heavy, RpcParams rpcParams = default)
     {
         // Só o dono desta arma pode reportar golpes com ela
         if (rpcParams.Receive.SenderClientId != OwnerClientId) return;
@@ -183,10 +372,10 @@ public class WeaponMelee : Weapon
         IDamageable target = ResolveReportedTarget(netObj, colliderName, out Collider col);
         if (target == null) return;
 
-        ServerApplyHit(target, col, point, dir.normalized, swingId);
+        ServerApplyHit(target, col, point, dir.normalized, swingId, heavy);
     }
 
-    private void ServerApplyHit(IDamageable target, Collider col, Vector3 point, Vector3 dir, int swingId)
+    private void ServerApplyHit(IDamageable target, Collider col, Vector3 point, Vector3 dir, int swingId, bool heavy)
     {
         if (data == null) return;
 
@@ -197,22 +386,37 @@ public class WeaponMelee : Weapon
             if (!ServerAllowAction(data.hitDelay + data.swingDuration + data.cooldown)) return;
 
             serverSwingId = swingId;
+            serverSwingHeavy = heavy;
             serverHitThisSwing.Clear();
         }
 
-        if (data.maxTargetsPerSwing > 0 && serverHitThisSwing.Count >= data.maxTargetsPerSwing) return;
+        heavy = serverSwingHeavy; // o tipo de golpe é o do primeiro hit desse golpe
+        int maxTargets = SwingMaxTargets(heavy);
+        if (maxTargets > 0 && serverHitThisSwing.Count >= maxTargets) return;
 
         // Distância plausível, na visão (atrasada) do host
         var targetComponent = target as Component;
         Vector3 targetPos = col != null ? col.bounds.center
                           : targetComponent != null ? targetComponent.transform.position
                           : point;
-        if (Vector3.Distance(AttackerPosition, targetPos) > data.range + serverRangeSlack) return;
+        if (Vector3.Distance(AttackerPosition, targetPos) > SwingRange(heavy) + serverRangeSlack) return;
 
         if (!serverHitThisSwing.Add(target)) return; // um dano por alvo por golpe
 
         float damage = data.damage * (OwnerPerks != null ? OwnerPerks.MeleeDamageMultiplier : 1f);
+        if (heavy) damage *= data.heavyDamageMultiplier;
         DealDamage(target, point, col, dir, damage, DamageType.Melee);
+
+        // O golpe pesado faz o zombie cambalear
+        if (heavy && data.heavyStagger > 0f && targetComponent != null)
+        {
+            ZombieAI ai = targetComponent.GetComponentInParent<ZombieAI>();
+            if (ai != null)
+            {
+                Vector3 push = dir; push.y = 0f;
+                ai.ServerStun(data.heavyStagger, push.normalized * 0.4f);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- Stop swing on hit
