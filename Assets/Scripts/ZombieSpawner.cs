@@ -15,6 +15,23 @@ public class ZombieSpawner : NetworkBehaviour
     [Tooltip("Index 0 is Wave 1. If wave exceeds list, it uses the last number.")]
     public int[] zombiesPerWave = new int[] { 6, 8, 12, 15, 23, 25, 26, 31 };
 
+    [Tooltip("Zombies a mais por cada ronda depois do fim da lista acima (antes da escala por jogadores). 0 = fica no último valor.")]
+    [Min(0)] public int extraZombiesPerRoundAfterList = 3;
+
+    [Header("Vida por ronda (estilo COD Zombies)")]
+    [Tooltip("Desligado = os zombies têm sempre a vida do prefab.")]
+    public bool scaleHealthPerRound = true;
+    [Tooltip("Até esta ronda (inclusive) a vida sobe de forma linear; depois cresce em percentagem.")]
+    [Min(1)] public int linearHealthUntilRound = 9;
+    [Tooltip("Vida extra por ronda na fase linear, em fração da vida do prefab. 0.15 = ronda 9 tem 2.2x.")]
+    [Min(0f)] public float linearHealthPerRound = 0.15f;
+    [Tooltip("Depois da fase linear, a vida é multiplicada por isto a cada ronda. 1.08 = +8% por ronda.")]
+    [Min(1f)] public float healthGrowthPerRound = 1.08f;
+    [Tooltip("Limite do multiplicador de vida. 0 = sem limite.")]
+    [Min(0f)] public float maxHealthMultiplier = 0f;
+    [Tooltip("Aplica também a escala de vida aos camelos.")]
+    public bool scaleCamelHealth = true;
+
     public GameObject zombiePrefab;
     public int maxZombiesOnMap = 10;
     public float timeBetweenWaves = 5f;
@@ -266,7 +283,8 @@ public class ZombieSpawner : NetworkBehaviour
             if (waveIndex < zombiesPerWave.Length)
                 zombiesLeftToSpawnInWave = zombiesPerWave[waveIndex];
             else
-                zombiesLeftToSpawnInWave = zombiesPerWave[zombiesPerWave.Length - 1];
+                zombiesLeftToSpawnInWave = zombiesPerWave[zombiesPerWave.Length - 1]
+                    + extraZombiesPerRoundAfterList * (waveIndex - (zombiesPerWave.Length - 1));
 
             // Mais jogadores = mais zombies (os 10% armored / 20% crawlers são calculados já com este total)
             zombiesLeftToSpawnInWave = Mathf.RoundToInt(zombiesLeftToSpawnInWave * PlayerScale());
@@ -284,10 +302,28 @@ public class ZombieSpawner : NetworkBehaviour
         spawnTimer = 0f;
 
         if (logRoundType)
-            Debug.Log($"ZombieSpawner: ronda {currentWave.Value} -> {(isCamelRound ? "CAMELOS" : "zombies")} ({zombiesLeftToSpawnInWave}, escala x{PlayerScale():0.##})", this);
+            Debug.Log($"ZombieSpawner: ronda {currentWave.Value} -> {(isCamelRound ? "CAMELOS" : "zombies")} ({zombiesLeftToSpawnInWave}, escala x{PlayerScale():0.##}, vida x{HealthMultiplier(currentWave.Value):0.##})", this);
 
         PlayRoundSoundRpc(true);
         isWaitingForNextWave = false;
+    }
+
+    /// <summary>
+    /// Multiplicador da vida dos zombies nesta ronda (1 = vida do prefab). Linear até linearHealthUntilRound
+    /// e depois cresce healthGrowthPerRound por ronda, como no COD Zombies.
+    /// </summary>
+    public float HealthMultiplier(int round)
+    {
+        if (!scaleHealthPerRound || round <= 1) return 1f;
+
+        int linearRounds = Mathf.Min(round, linearHealthUntilRound) - 1;
+        float mult = 1f + linearHealthPerRound * linearRounds;
+
+        int growthRounds = round - linearHealthUntilRound;
+        if (growthRounds > 0) mult *= Mathf.Pow(healthGrowthPerRound, growthRounds);
+
+        if (maxHealthMultiplier > 0f) mult = Mathf.Min(mult, maxHealthMultiplier);
+        return mult;
     }
 
     /// <summary>Multiplicador pelo número de jogadores ligados (1 jogador = 1x).</summary>
@@ -353,6 +389,14 @@ public class ZombieSpawner : NetworkBehaviour
         }
 
         GameObject newZombie = Instantiate(prefab, spawnPosition, point.transform.rotation);
+
+        // Vida da ronda (só o servidor conta a vida, por isso basta aplicar aqui, antes do Spawn)
+        if (!isCamelRound || scaleCamelHealth)
+        {
+            ZombieHealth zombieHealth = newZombie.GetComponent<ZombieHealth>();
+            if (zombieHealth != null) zombieHealth.ApplyHealthMultiplier(HealthMultiplier(currentWave.Value));
+        }
+
         newZombie.GetComponent<NetworkObject>().Spawn(); // aparece em todos os jogadores
         if (armored) armoredLeftToSpawnInWave--;
         if (crawler) crawlersLeftToSpawnInWave--;
