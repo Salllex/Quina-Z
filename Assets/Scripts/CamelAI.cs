@@ -426,11 +426,11 @@ public class CamelAI : ZombieAI
         if (!attackDamageDone && t >= attackDuration * headButHitPoint)
         {
             attackDamageDone = true;
+            // A distância no chão é decidida pelo jogador atacado (ZombieAI.ResolveHit); a altura fica no servidor
             if (chaseTarget != null && !chaseTarget.IsDowned &&
-                FlatDistance(chaseTarget.transform.position) <= attackRange * 1.3f &&
                 CanReachVertically(chaseTarget.transform.position))
             {
-                chaseTarget.TakeDamage(new DamageInfo { damage = attackDamage });
+                ResolveHit(chaseTarget, attackDamage, attackRange * hitRangeMultiplier);
             }
         }
 

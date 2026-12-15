@@ -9,11 +9,24 @@ using UnityEngine.InputSystem;
 ///
 /// A swing fires a ray every 'rayInterval' seconds, sweeping from the start angle to the end angle of the arc
 /// relative to where the camera is looking. A target caught by several rays is only damaged once per swing.
+///
+/// Rede (autoridade no cliente):
+///   Quem decide se o golpe acertou é o jogador que ataca, com aquilo que vê no ecrã. O feedback (som de
+///   impacto, parar o golpe) é imediato. Depois envia ao host "acertei no alvo X, no collider Y" e o host só
+///   valida (dono da arma, ritmo dos golpes, distância plausível, um dano por alvo por golpe) e aplica o dano.
+///   Antes, o cliente mandava os raios e o host fazia o raycast contra as posições DELE dos zombies, que chegam
+///   com atraso: no ecrã do cliente acertava, no host falhava. Num co-op PvE a batota não é uma preocupação,
+///   por isso esta troca compensa.
 /// </summary>
 public class WeaponMelee : Weapon
 {
     [Header("Melee")]
     public MeleeData data;
+
+    [Header("Rede (validação no host)")]
+    [Tooltip("Metros de folga na verificação de distância do host. O host vê o atacante e o alvo com atraso, " +
+             "por isso aceita hits um pouco para lá do alcance da arma.")]
+    public float serverRangeSlack = 3f;
 
     public override WeaponData BaseData => data;
 
@@ -21,12 +34,18 @@ public class WeaponMelee : Weapon
     private bool isSwinging;
     private int swingCounter;
 
-    // Server-side bookkeeping so one swing only damages each target once
+    // Só no dono: o que este golpe já acertou
+    private readonly HashSet<IDamageable> localHitThisSwing = new HashSet<IDamageable>();
+    private bool localWallSoundPlayed;
+    private bool localSwingStopped;
+
+    // Só no servidor: validação dos hits que os clientes reportam
     private int serverSwingId = -1;
-    private bool serverWallSoundPlayed;
-    private bool serverSwingStopped;
-    private int stoppedSwingId = -1; // on the attacking player: the swing that was cut short
+    private float serverSwingStartTime = -999f;
     private readonly HashSet<IDamageable> serverHitThisSwing = new HashSet<IDamageable>();
+
+    // Cache para encontrar um collider pelo nome dentro do alvo (colliders não viajam pela rede)
+    private static readonly List<Collider> colliderBuffer = new List<Collider>();
 
     protected override void ResetState()
     {
@@ -50,10 +69,15 @@ public class WeaponMelee : Weapon
         StartCoroutine(SwingRoutine());
     }
 
+    // ---------------------------------------------------------------- Golpe (corre no dono)
     private IEnumerator SwingRoutine()
     {
         isSwinging = true;
         int swingId = ++swingCounter;
+
+        localHitThisSwing.Clear();
+        localWallSoundPlayed = false;
+        localSwingStopped = false;
 
         SetTrigger(fireTrigger);
         PlaySound(data.attackSound);
@@ -76,13 +100,11 @@ public class WeaponMelee : Weapon
             Vector3 origin = aimOrigin.position;
             Debug.DrawRay(origin, dir * data.range, Color.cyan, 0.5f);
 
-            if (RunsOnServer) ServerSwingRay(origin, dir, swingId);
-            else SwingRayServerRpc(origin, dir, swingId);
+            LocalSwingRay(origin, dir, swingId);
 
-            if (elapsed >= data.swingDuration) break;
+            if (localSwingStopped || elapsed >= data.swingDuration) break;
 
             yield return new WaitForSeconds(interval);
-            if (stoppedSwingId == swingId) break; // something was hit, stop sending rays
             elapsed += interval;
         }
 
@@ -90,26 +112,10 @@ public class WeaponMelee : Weapon
         isSwinging = false;
     }
 
-    [Rpc(SendTo.Server)]
-    private void SwingRayServerRpc(Vector3 origin, Vector3 dir, int swingId)
+    /// <summary>Um raio do golpe, contra o mundo tal como ESTE jogador o vê.</summary>
+    private void LocalSwingRay(Vector3 origin, Vector3 dir, int swingId)
     {
-        ServerSwingRay(origin, dir, swingId);
-    }
-
-    private void ServerSwingRay(Vector3 origin, Vector3 dir, int swingId)
-    {
-        // A new swing starts a fresh list of targets already hit
-        if (swingId != serverSwingId)
-        {
-            serverSwingId = swingId;
-            serverHitThisSwing.Clear();
-            serverWallSoundPlayed = false;
-            serverSwingStopped = false;
-        }
-
-        if (serverSwingStopped) return; // an earlier ray already ended this swing
-
-        if (data.maxTargetsPerSwing > 0 && serverHitThisSwing.Count >= data.maxTargetsPerSwing) return;
+        if (data.maxTargetsPerSwing > 0 && localHitThisSwing.Count >= data.maxTargetsPerSwing) return;
 
         // The thick ray skips anything it starts inside of (e.g. standing right against a wall),
         // which let swings reach zombies behind it. A thin ray finds the wall reliably.
@@ -129,54 +135,130 @@ public class WeaponMelee : Weapon
         IDamageable target = FindDamageable(hit.collider);
         if (target == null)
         {
-            if (!serverWallSoundPlayed)
+            if (!localWallSoundPlayed)
             {
-                serverWallSoundPlayed = true;
+                localWallSoundPlayed = true;
                 PlayHitSound(false, hit.point);
             }
             RaiseHit(hit, false);
-            if (data.stopSwingOnHit) StopSwing(swingId);
+            if (data.stopSwingOnHit) StopSwing();
             return;
         }
 
-        if (!serverHitThisSwing.Add(target)) return; // already damaged by an earlier ray of this swing
+        if (!localHitThisSwing.Add(target)) return; // already hit by an earlier ray of this swing
 
-        PlayerPerks ownerPerks = GetComponentInParent<PlayerPerks>();
-        float damage = data.damage * (ownerPerks != null ? ownerPerks.MeleeDamageMultiplier : 1f);
-        DealDamage(target, hit, dir, damage, DamageType.Melee);
+        // Feedback imediato, sem esperar pelo host
         PlayHitSound(true, hit.point);
         RaiseHit(hit, true);
-        if (data.stopSwingOnHit) StopSwing(swingId);
+
+        ReportHit(target, hit, dir, swingId);
+
+        if (data.stopSwingOnHit) StopSwing();
+    }
+
+    /// <summary>Envia o hit ao servidor (ou aplica-o já, se este PC for o servidor).</summary>
+    private void ReportHit(IDamageable target, RaycastHit hit, Vector3 dir, int swingId)
+    {
+        // Sem rede (cena de teste) ou host a atacar: aplica diretamente, com a mesma validação
+        if (RunsOnServer)
+        {
+            ServerApplyHit(target, hit.collider, hit.point, dir, swingId);
+            return;
+        }
+
+        var component = target as Component;
+        NetworkObject netObj = component != null ? component.GetComponentInParent<NetworkObject>() : null;
+
+        // Alvos sem NetworkObject só existem de verdade no servidor (ex.: WellExplosionTarget, que ignora melee)
+        if (netObj == null || !netObj.IsSpawned) return;
+
+        MeleeHitServerRpc(netObj, hit.collider != null ? hit.collider.name : "", hit.point, dir, swingId);
+    }
+
+    // ---------------------------------------------------------------- Validação no servidor
+    [Rpc(SendTo.Server)]
+    private void MeleeHitServerRpc(NetworkObjectReference targetRef, string colliderName, Vector3 point,
+                                   Vector3 dir, int swingId, RpcParams rpcParams = default)
+    {
+        // Só o dono desta arma pode reportar golpes com ela
+        if (rpcParams.Receive.SenderClientId != OwnerClientId) return;
+
+        // O alvo pode já ter desaparecido (ex.: outro jogador matou-o entretanto)
+        if (!targetRef.TryGet(out NetworkObject netObj)) return;
+
+        Collider col = FindColliderByName(netObj, colliderName);
+        IDamageable target = col != null ? FindDamageable(col) : netObj.GetComponentInChildren<IDamageable>();
+        if (target == null) return;
+
+        ServerApplyHit(target, col, point, dir.normalized, swingId);
+    }
+
+    private void ServerApplyHit(IDamageable target, Collider col, Vector3 point, Vector3 dir, int swingId)
+    {
+        if (data == null) return;
+
+        // Novo golpe: não pode chegar mais depressa do que a arma permite (com margem para jitter da rede)
+        if (swingId != serverSwingId)
+        {
+            if (swingId < serverSwingId) return; // golpe antigo, já ultrapassado
+
+            float minGap = (data.hitDelay + data.swingDuration + data.cooldown) * 0.5f;
+            if (Time.time - serverSwingStartTime < minGap) return;
+
+            serverSwingId = swingId;
+            serverSwingStartTime = Time.time;
+            serverHitThisSwing.Clear();
+        }
+
+        if (data.maxTargetsPerSwing > 0 && serverHitThisSwing.Count >= data.maxTargetsPerSwing) return;
+
+        // Distância plausível, na visão (atrasada) do host
+        var targetComponent = target as Component;
+        Vector3 targetPos = col != null ? col.bounds.center
+                          : targetComponent != null ? targetComponent.transform.position
+                          : point;
+        Vector3 attackerPos = ignoreRoot != null ? ignoreRoot.position : transform.position;
+        if (Vector3.Distance(attackerPos, targetPos) > data.range + serverRangeSlack) return;
+
+        if (!serverHitThisSwing.Add(target)) return; // um dano por alvo por golpe
+
+        float damage = data.damage * (OwnerPerks != null ? OwnerPerks.MeleeDamageMultiplier : 1f);
+        DealDamage(target, point, col, dir, damage, DamageType.Melee);
+    }
+
+    private static Collider FindColliderByName(NetworkObject netObj, string colliderName)
+    {
+        if (string.IsNullOrEmpty(colliderName)) return null;
+
+        netObj.GetComponentsInChildren(false, colliderBuffer);
+        foreach (Collider c in colliderBuffer)
+            if (c.name == colliderName) return c;
+        return null;
     }
 
     // ---------------------------------------------------------------- Stop swing on hit
-    private void StopSwing(int swingId)
+    private void StopSwing()
     {
-        serverSwingStopped = true;
-        if (IsSpawned) StopSwingRpc(swingId);
-        else OnSwingStopped(swingId);
-    }
-
-    [Rpc(SendTo.ClientsAndHost)]
-    private void StopSwingRpc(int swingId)
-    {
-        OnSwingStopped(swingId);
-    }
-
-    private void OnSwingStopped(int swingId)
-    {
-        stoppedSwingId = swingId;                       // the attacking player's swing loop sees this and ends
+        localSwingStopped = true;                       // o ciclo do golpe vê isto e acaba
         if (audioSource != null) audioSource.Stop();    // cuts the swing sound; hit sounds use their own source
+        if (IsSpawned) StopSwingSoundRpc();
+    }
+
+    // Nos outros jogadores: corta também o som do golpe
+    [Rpc(SendTo.NotOwner)]
+    private void StopSwingSoundRpc()
+    {
+        if (audioSource != null) audioSource.Stop();
     }
 
     // ---------------------------------------------------------------- Hit sounds
     private void PlayHitSound(bool enemy, Vector3 point)
     {
+        PlayHitSoundLocal(enemy, point);       // quem ataca ouve logo
         if (IsSpawned) HitSoundRpc(enemy, point);
-        else PlayHitSoundLocal(enemy, point);
     }
 
-    [Rpc(SendTo.ClientsAndHost)]
+    [Rpc(SendTo.NotOwner)]
     private void HitSoundRpc(bool enemy, Vector3 point)
     {
         PlayHitSoundLocal(enemy, point);

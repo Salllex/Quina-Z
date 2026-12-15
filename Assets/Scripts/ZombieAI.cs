@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.AI;
@@ -11,6 +12,14 @@ public class ZombieAI : NetworkBehaviour
     public float attackRange = 2f;
     public float attackCooldown = 1.5f;
 
+    [Header("Rede (golpes decididos por quem é atacado)")]
+    [Tooltip("O golpe acerta se, no ecrã do jogador atacado, a distância ao zombie for até attackRange x isto.")]
+    public float hitRangeMultiplier = 1.3f;
+    [Tooltip("Metros de folga na verificação final do host. O host vê os clientes com atraso, por isso é tolerante.")]
+    public float serverHitSlack = 4f;
+    [Tooltip("Segundos que o host espera pela resposta do jogador atacado. Depois disso o golpe conta como falhado.")]
+    public float hitConfirmTimeout = 1.5f;
+
     protected NavMeshAgent agent;
     private PlayerHealth target;
     private float nextRetarget;
@@ -23,6 +32,18 @@ public class ZombieAI : NetworkBehaviour
     private float attackHitTime;
     private float attackEndTime;
     private bool moveAnimPlaying = true;
+
+    // Golpes à espera da confirmação do jogador atacado (só no servidor)
+    private struct PendingHit
+    {
+        public int id;
+        public PlayerHealth target;
+        public float damage;
+        public float range;
+        public float expiresAt;
+    }
+    private readonly List<PendingHit> pendingHits = new List<PendingHit>();
+    private int attackCounter;
 
     public override void OnNetworkSpawn()
     {
@@ -86,7 +107,7 @@ public class ZombieAI : NetworkBehaviour
         // Sem animações de ataque (ex.: crawler): dano imediato, como antes
         if (zombieAnim == null || !zombieAnim.HasAttackAnimations)
         {
-            target.TakeDamage(new DamageInfo { damage = attackDamage });
+            ResolveHit(target, attackDamage, attackRange * hitRangeMultiplier);
             return;
         }
 
@@ -114,12 +135,84 @@ public class ZombieAI : NetworkBehaviour
         {
             attackHitDone = true;
 
-            // Só acerta se o jogador ainda estiver ao alcance (pode ter fugido ou caído durante o golpe)
-            if (target != null && !target.IsDowned && FlatDistanceToTarget() <= attackRange * 1.3f)
-                target.TakeDamage(new DamageInfo { damage = attackDamage });
+            // Só acerta se o jogador ainda estiver ao alcance (pode ter fugido ou caído durante o golpe).
+            // Quem decide a distância é o próprio jogador atacado (ver ResolveHit).
+            if (target != null && !target.IsDowned)
+                ResolveHit(target, attackDamage, attackRange * hitRangeMultiplier);
         }
 
         if (Time.time >= attackEndTime) attacking = false;
+    }
+
+    // ---------------------------------------------------------------- Golpes com rede
+    /// <summary>
+    /// Só no servidor. Decide se o golpe deste zombie acerta em 'victim', dentro de 'range' metros (distância no chão).
+    ///
+    /// Os clientes têm autoridade sobre a própria posição, por isso o host vê-os sempre com atraso:
+    /// quem estava a fugir ainda parece estar perto, e o golpe acertava "de longe". Por isso:
+    ///   - jogador do host (ou sem rede): o servidor vê a posição real e decide já;
+    ///   - jogador de um cliente: o servidor pergunta-lhe (PlayerHealth.SendZombieAttack). O cliente verifica a
+    ///     distância com a sua posição real e o zombie como o vê, e se estiver ao alcance confirma
+    ///     (ServerConfirmHit). O host só aplica o dano depois de uma verificação larga.
+    /// </summary>
+    protected void ResolveHit(PlayerHealth victim, float damage, float range)
+    {
+        if (victim == null || victim.IsDowned) return;
+
+        if (!IsSpawned || !victim.IsSpawned || victim.IsOwnedByServer)
+        {
+            if (FlatDistanceTo(victim) <= range)
+                victim.TakeDamage(new DamageInfo { damage = damage });
+            return;
+        }
+
+        DropExpiredHits();
+
+        int id = ++attackCounter;
+        pendingHits.Add(new PendingHit
+        {
+            id = id,
+            target = victim,
+            damage = damage,
+            range = range,
+            expiresAt = Time.time + hitConfirmTimeout
+        });
+
+        victim.SendZombieAttack(NetworkObject, id, range);
+    }
+
+    /// <summary>Só no servidor. O jogador atacado confirmou que, no ecrã dele, o golpe 'attackId' acertou.</summary>
+    public void ServerConfirmHit(PlayerHealth player, int attackId)
+    {
+        if (!IsServer) return;
+
+        for (int i = 0; i < pendingHits.Count; i++)
+        {
+            PendingHit hit = pendingHits[i];
+            if (hit.id != attackId || hit.target != player) continue;
+
+            pendingHits.RemoveAt(i);
+
+            if (Time.time > hit.expiresAt) return;   // resposta demasiado tardia
+            if (player.IsDowned) return;
+            if (FlatDistanceTo(player) > hit.range + serverHitSlack) return; // muito longe até para o host
+
+            player.TakeDamage(new DamageInfo { damage = hit.damage });
+            return;
+        }
+    }
+
+    private void DropExpiredHits()
+    {
+        float now = Time.time;
+        pendingHits.RemoveAll(h => h.target == null || now > h.expiresAt);
+    }
+
+    private float FlatDistanceTo(PlayerHealth player)
+    {
+        Vector3 d = player.transform.position - transform.position;
+        d.y = 0f;
+        return d.magnitude;
     }
 
     /// <summary>Volta à animação de movimento (Run/Walk/Crawl) depois de um ataque.</summary>
@@ -128,13 +221,6 @@ public class ZombieAI : NetworkBehaviour
         if (zombieAnim == null || moveAnimPlaying) return;
         moveAnimPlaying = true;
         zombieAnim.PlayMove();
-    }
-
-    private float FlatDistanceToTarget()
-    {
-        Vector3 d = target.transform.position - transform.position;
-        d.y = 0f;
-        return d.magnitude;
     }
 
     private void FaceTarget()

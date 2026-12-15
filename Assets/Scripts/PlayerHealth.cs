@@ -117,6 +117,42 @@ public class PlayerHealth : NetworkBehaviour, IDamageable
         if (IsOwner) SetPrompt(null);
     }
 
+    // ---------------------------------------------------------------- Golpes de zombies
+    // O host vê este jogador com atraso, por isso é o próprio jogador que decide se um golpe o apanhou
+    // (ver ZombieAI.ResolveHit). Fluxo: servidor -> dono (ZombieAttackRpc) -> servidor (ConfirmZombieHitRpc).
+
+    /// <summary>Só no servidor: avisa o dono deste jogador de que o zombie o tentou atingir.</summary>
+    public void SendZombieAttack(NetworkObject zombie, int attackId, float range)
+    {
+        if (!IsServer) return;
+        ZombieAttackRpc(zombie, attackId, range);
+    }
+
+    // Corre no PC deste jogador: compara a posição real dele com o zombie tal como o vê
+    [Rpc(SendTo.Owner)]
+    private void ZombieAttackRpc(NetworkObjectReference zombieRef, int attackId, float range)
+    {
+        if (IsDowned) return;
+        if (!zombieRef.TryGet(out NetworkObject zombie)) return;
+
+        Vector3 d = zombie.transform.position - transform.position;
+        d.y = 0f;
+        if (d.magnitude > range) return; // no ecrã dele, fugiu a tempo
+
+        ConfirmZombieHitRpc(zombieRef, attackId);
+    }
+
+    [Rpc(SendTo.Server)]
+    private void ConfirmZombieHitRpc(NetworkObjectReference zombieRef, int attackId, RpcParams rpcParams = default)
+    {
+        if (rpcParams.Receive.SenderClientId != OwnerClientId) return; // só o próprio jogador confirma
+        if (!zombieRef.TryGet(out NetworkObject zombie)) return;      // o zombie morreu entretanto
+
+        ZombieAI ai = zombie.GetComponent<ZombieAI>();
+        if (ai == null) ai = zombie.GetComponentInChildren<ZombieAI>();
+        if (ai != null) ai.ServerConfirmHit(this, attackId);
+    }
+
     public void TakeDamage(DamageInfo info)
     {
         if (!IsServer) return; 

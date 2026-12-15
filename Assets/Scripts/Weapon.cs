@@ -11,7 +11,8 @@ using System.Reflection;
 ///   Firearm, MeleeWeapon, ProjectileWeapon
 ///
 /// Common stuff lives here: references, draw animation, busy state, damage helper, events.
-/// Hits are applied on the server (host); clients send their aim to the server with an RPC.
+/// Hits are applied on the server (host). Firearms: clients send their aim to the server with an RPC.
+/// Melee: the attacking player detects the hit locally and the server validates it (see WeaponMelee).
 ///
 /// Hooks for other systems:
 ///   - Player movement: set weapon.IsMoving every frame, read weapon.MovementSpeedMultiplier.
@@ -111,7 +112,8 @@ public abstract class Weapon : NetworkBehaviour
     public event Action OnFired;
     public event Action OnReloadStarted;
     public event Action OnReloadFinished;
-    /// <summary>Hit info, and whether the thing hit was an IDamageable. Only fires on the server/host.</summary>
+    /// <summary>Hit info, and whether the thing hit was an IDamageable.
+    /// Firearms: fires on the server/host. Melee: fires on the attacking player's machine.</summary>
     public event Action<RaycastHit, bool> OnHit;
 
     protected void RaiseAmmoChanged() => OnAmmoChanged?.Invoke();
@@ -420,13 +422,19 @@ public abstract class Weapon : NetworkBehaviour
 
     protected void DealDamage(IDamageable target, RaycastHit hit, Vector3 dir, float damage, DamageType type)
     {
+        DealDamage(target, hit.point, hit.collider, dir, damage, type);
+    }
+
+    /// <summary>Same as above, for hits reported over the network (there is no RaycastHit on the server).</summary>
+    protected void DealDamage(IDamageable target, Vector3 point, Collider collider, Vector3 dir, float damage, DamageType type)
+    {
         target.TakeDamage(new DamageInfo
         {
             damage = damage,
-            point = hit.point,
+            point = point,
             direction = dir,
             force = dir * BaseData.impactForce,
-            collider = hit.collider,
+            collider = collider,
             source = this,
             type = type
         });
