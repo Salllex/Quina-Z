@@ -15,6 +15,10 @@ public class NetworkMenu : MonoBehaviour
     [SerializeField] private int maxPlayers = 4;   // including the host
     [SerializeField] private string mainMenuScene = "MainMenu";
 
+    [Tooltip("Região do Unity Relay (ex.: europe-west4). Vazio = automática: a Unity mede a latência e escolhe. " +
+             "A região escolhida aparece na Console ao criar o jogo.")]
+    [SerializeField] private string relayRegion = "";
+
     // true quando o jogador chegou aqui vindo do menu principal (MenuLaunch)
     private bool launchedFromMenu;
     private bool starting;
@@ -119,7 +123,9 @@ public class NetworkMenu : MonoBehaviour
             if (!await SignInAsync()) return;
 
             // Reserve room on Unity's relay servers (maxPlayers - 1 = clients besides the host)
-            Allocation allocation = await RelayService.Instance.CreateAllocationAsync(maxPlayers - 1);
+            Allocation allocation = await RelayService.Instance.CreateAllocationAsync(
+                maxPlayers - 1, string.IsNullOrWhiteSpace(relayRegion) ? null : relayRegion.Trim());
+            Debug.Log($"NetworkMenu: Relay na região '{allocation.Region}'.");
             currentJoinCode = await RelayService.Instance.GetJoinCodeAsync(allocation.AllocationId);
 
             var transport = NetworkManager.Singleton.GetComponent<UnityTransport>();

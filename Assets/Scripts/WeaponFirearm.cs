@@ -88,6 +88,15 @@ public class WeaponFirearm : Weapon
 
     private readonly HashSet<IDamageable> hitThisShot = new HashSet<IDamageable>();
 
+    // Rede: cada disparo (com todos os chumbos) tem um id; o servidor limita os hits por disparo
+    private int shotCounter;
+    private int serverShotId = -1;
+    private int serverHitsThisShot;
+
+    [Header("Rede (validação no host)")]
+    [Tooltip("Metros de folga na verificação de distância do host (o host vê o atirador e o alvo com atraso).")]
+    public float serverRangeSlack = 5f;
+
     // ---------------------------------------------------------------- Lifecycle / ammo
     protected override void OnDisable()
     {
@@ -383,8 +392,9 @@ public class WeaponFirearm : Weapon
         AmmoInMagazine--;
         if (data.requiresCycling) Chambered = false; // the fired round has to be replaced by cycling the bolt
 
+        int shotId = ++shotCounter;
         for (int i = 0; i < Mathf.Max(1, data.pellets); i++)
-            FireRay(CurrentSpread);
+            FireRay(CurrentSpread, shotId);
 
         // Every shot makes the next one less accurate (bloom) and kicks the view (recoil)
         bloom = Mathf.Min(data.maxBloom, bloom + data.bloomPerShot);
@@ -400,26 +410,71 @@ public class WeaponFirearm : Weapon
             autoCycleRoutine = StartCoroutine(AutoCycleAfterShotRoutine());
     }
 
-    private void FireRay(float spreadDegrees)
+    private void FireRay(float spreadDegrees, int shotId)
     {
         Vector3 origin = aimOrigin.position;
         Vector3 dir = ApplySpread(aimOrigin.rotation, spreadDegrees);
         DebugLine(origin, origin + dir * data.range, Color.yellow); // where this shot is aimed (drawn on your machine)
 
+        // Autoridade no cliente: a bala é calculada contra o mundo que ESTE jogador vê; os hits vão para o host validar
+        LocalFire(origin, dir, shotId);
+    }
+
+    /// <summary>Envia um hit ao servidor (ou aplica-o já, se este PC for o servidor).</summary>
+    private void ReportBulletHit(IDamageable target, RaycastHit hit, Vector3 dir, float damage, int shotId)
+    {
         if (RunsOnServer)
-            ServerFire(origin, dir);      // the host applies it directly
-        else
-            FireServerRpc(origin, dir);   // a client asks the host
+        {
+            ServerApplyBulletHit(target, hit.collider, hit.point, dir, damage, shotId);
+            return;
+        }
+
+        NetworkObject netObj = FindNetworkObject(target);
+        if (netObj == null) return; // alvos fora da rede só existem de verdade no servidor
+
+        BulletHitServerRpc(netObj, hit.collider != null ? hit.collider.name : "", hit.point, dir, damage, shotId);
     }
 
     [Rpc(SendTo.Server)]
-    private void FireServerRpc(Vector3 origin, Vector3 dir)
+    private void BulletHitServerRpc(NetworkObjectReference targetRef, string colliderName, Vector3 point, Vector3 dir,
+                                    float damage, int shotId, RpcParams rpcParams = default)
     {
-        ServerFire(origin, dir);
+        if (rpcParams.Receive.SenderClientId != OwnerClientId) return; // só o dono da arma
+        if (!targetRef.TryGet(out NetworkObject netObj)) return;          // alvo já desapareceu
+
+        IDamageable target = ResolveReportedTarget(netObj, colliderName, out Collider col);
+        if (target == null) return;
+
+        ServerApplyBulletHit(target, col, point, dir.normalized, damage, shotId);
     }
 
-    // Corre em TODAS as máquinas: põe o buraco de bala na parede
-    [Rpc(SendTo.ClientsAndHost)]
+    private void ServerApplyBulletHit(IDamageable target, Collider col, Vector3 point, Vector3 dir, float damage, int shotId)
+    {
+        if (data == null) return;
+
+        // Novo disparo: ritmo máximo da arma, com folga para o jitter da rede
+        if (shotId != serverShotId)
+        {
+            if (shotId < serverShotId) return;
+            if (!ServerAllowAction(data.SecondsBetweenShots * 0.8f, 6)) return;
+
+            serverShotId = shotId;
+            serverHitsThisShot = 0;
+        }
+
+        // Um disparo não pode acertar em mais alvos do que os chumbos x penetrações permitem
+        int maxHits = Mathf.Max(1, data.pellets) * (data.maxTargetPenetrations + 1);
+        if (++serverHitsThisShot > maxHits) return;
+
+        if (Vector3.Distance(AttackerPosition, point) > data.range + serverRangeSlack) return;
+
+        // O dano já vem com queda por distância e perdas por penetração; nunca pode passar do dano base
+        damage = Mathf.Clamp(damage, 0f, data.damage);
+        DealDamage(target, point, col, dir, damage, DamageType.Bullet);
+    }
+
+    // Corre nos outros jogadores: põe o buraco de bala na parede (o atirador já o pôs)
+    [Rpc(SendTo.NotOwner)]
     private void BulletHoleFxRpc(Vector3 point, Vector3 normal)
     {
         BulletHoles.Spawn(point, normal);
@@ -438,8 +493,8 @@ public class WeaponFirearm : Weapon
             Debug.Log($"[BulletHole] {(fixedSurface ? "criado em" : "recusado em")} '{hit.collider.name}' (layer {LayerMask.LayerToName(hit.collider.gameObject.layer)}, rigidbody: {hit.collider.attachedRigidbody != null})", hit.collider);
         if (!fixedSurface) return;
 
-        if (IsSpawned) BulletHoleFxRpc(hit.point, hit.normal);   // todos os jogadores veem
-        else BulletHoles.Spawn(hit.point, hit.normal);           // cena de teste sem rede
+        BulletHoles.Spawn(hit.point, hit.normal);                // o atirador vê logo
+        if (IsSpawned) BulletHoleFxRpc(hit.point, hit.normal);   // e os outros jogadores também
     }
 
     /// <summary>False para tudo o que se mexe ou pode desaparecer: física, zombies, camelos, cadáveres.</summary>
@@ -452,10 +507,10 @@ public class WeaponFirearm : Weapon
     }
 
     /// <summary>
-    /// Server side of one bullet. Walks along the ray hit by hit: damages targets (losing some damage
-    /// for each one passed), and tries to go through walls using the data's penetration settings.
+    /// One bullet, on the shooter's machine. Walks along the ray hit by hit: reports targets to the server
+    /// (losing some damage for each one passed), and tries to go through walls using the data's penetration settings.
     /// </summary>
-    private void ServerFire(Vector3 origin, Vector3 dir)
+    private void LocalFire(Vector3 origin, Vector3 dir, int shotId)
     {
         hitThisShot.Clear();
         float travelled = 0f;      // distance from the muzzle so far
@@ -477,7 +532,7 @@ public class WeaponFirearm : Weapon
             {
                 RaycastHit hit = hitBuffer[i];
                 if (IsIgnored(hit.collider)) continue;
-                DebugLine(origin, hit.point, Color.red); // how far the bullet really got (drawn on the host)
+                DebugLine(origin, hit.point, Color.red); // how far the bullet really got
 
                 float distance = travelled + hit.distance;
                 IDamageable target = FindDamageable(hit.collider);
@@ -488,7 +543,7 @@ public class WeaponFirearm : Weapon
                     if (!hitThisShot.Add(target)) continue;
 
                     float falloff = ComputeFalloff(distance, data.range, data.falloffStartDistance, data.damageAtMaxRange);
-                    DealDamage(target, hit, dir, data.damage * falloff * damageScale, DamageType.Bullet);
+                    ReportBulletHit(target, hit, dir, data.damage * falloff * damageScale, shotId);
                     RaiseHit(hit, true);
 
                     if (targetsHit >= data.maxTargetPenetrations) return; // bullet stops here
