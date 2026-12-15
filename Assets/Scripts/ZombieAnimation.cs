@@ -15,6 +15,8 @@ public class ZombieAnimation : NetworkBehaviour
     [Header("Estados no ZombieAnimator (maiúsculas incluídas)")]
     [Tooltip("Movimento deste zombie: Run (normal), Walk (armored) ou Crawl (crawler).")]
     public string moveState = "Run";
+    [Tooltip("Velocidade da animação de movimento (1 = normal). Sobe-a em zombies mais rápidos para os pés não deslizarem.")]
+    [Min(0.1f)] public float moveAnimSpeed = 1f;
     [Tooltip("Animações de ataque (uma é sorteada em cada ataque). Vazio = sem animação de ataque (ex.: crawler): o dano é imediato.")]
     public string[] attackStates = { "Attack1", "Attack2", "Attack3", "Attack4" };
     [Tooltip("Momento do golpe em cada ataque, de 0 (início da animação) a 1 (fim). Um valor por ataque; se faltar, usa 0.5.")]
@@ -55,7 +57,10 @@ public class ZombieAnimation : NetworkBehaviour
 
         // O controller só tem um estado por defeito: cada tipo de zombie começa no seu movimento
         if (animator.HasState(0, Animator.StringToHash(moveState)))
+        {
             animator.Play(moveState, 0, 0f);
+            animator.speed = moveAnimSpeed;
+        }
     }
 
     private void CheckState(string stateName)
@@ -103,7 +108,7 @@ public class ZombieAnimation : NetworkBehaviour
 
         if (!animator.HasState(0, Animator.StringToHash(state))) return;
 
-        animator.speed = isAttack ? Mathf.Max(0.1f, attackSpeed) : 1f; // só os ataques são acelerados
+        animator.speed = isAttack ? Mathf.Max(0.1f, attackSpeed) : moveAnimSpeed;
         animator.CrossFadeInFixedTime(state, crossFadeTime, 0, 0f);
     }
 }

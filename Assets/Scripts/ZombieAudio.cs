@@ -29,6 +29,8 @@ public class ZombieAudio : NetworkBehaviour
     [Tooltip("Chance that a hit makes a pain sound (1 = every hit, after the cooldown).")]
     [Range(0f, 1f)] public float painChance = 0.6f;
     public Vector2 painPitch = new Vector2(0.9f, 1.1f);
+    [Tooltip("Multiplica o tom da voz (gritos de dor). >1 = mais agudo, ex.: 1.25 no zombie rápido.")]
+    [Min(0.1f)] public float voicePitchMultiplier = 1f;
     [Min(1f)] public float painMaxDistance = 35f;
 
     private AudioSource footSource;
@@ -122,7 +124,7 @@ public class ZombieAudio : NetworkBehaviour
     {
         if (pain == null || clipIndex < 0 || clipIndex >= pain.Length || pain[clipIndex] == null) return;
 
-        painSource.pitch = Random.Range(painPitch.x, painPitch.y);
+        painSource.pitch = Random.Range(painPitch.x, painPitch.y) * voicePitchMultiplier;
         painSource.PlayOneShot(pain[clipIndex], painVolume);
     }
 
