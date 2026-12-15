@@ -11,7 +11,8 @@ using System.Reflection;
 ///   Firearm, MeleeWeapon, ProjectileWeapon
 ///
 /// Common stuff lives here: references, draw animation, busy state, damage helper, events.
-/// Hits are applied on the server (host); clients send their aim to the server with an RPC.
+/// Hits are applied on the server (host). Firearms: clients send their aim to the server with an RPC.
+/// Melee: the attacking player detects the hit locally and the server validates it (see WeaponMelee).
 ///
 /// Hooks for other systems:
 ///   - Player movement: set weapon.IsMoving every frame, read weapon.MovementSpeedMultiplier.
@@ -111,7 +112,8 @@ public abstract class Weapon : NetworkBehaviour
     public event Action OnFired;
     public event Action OnReloadStarted;
     public event Action OnReloadFinished;
-    /// <summary>Hit info, and whether the thing hit was an IDamageable. Only fires on the server/host.</summary>
+    /// <summary>Hit info, and whether the thing hit was an IDamageable.
+    /// Firearms: fires on the server/host. Melee: fires on the attacking player's machine.</summary>
     public event Action<RaycastHit, bool> OnHit;
 
     protected void RaiseAmmoChanged() => OnAmmoChanged?.Invoke();
@@ -385,6 +387,58 @@ public abstract class Weapon : NetworkBehaviour
         IsDrawing = false;
     }
 
+    // ---------------------------------------------------------------- Validação de hits reportados (servidor)
+    // Os clientes decidem os seus próprios hits e o servidor só valida. O ritmo é controlado por um "balde de
+    // fichas": cada ação gasta uma ficha e as fichas voltam ao ritmo da arma. A folga (burst) absorve RPCs que
+    // chegam juntos depois de um pico de latência, sem rejeitar golpes ou tiros legítimos.
+    private float serverActionTokens = -1f;
+    private float serverTokensUpdatedAt;
+
+    /// <summary>Só no servidor. True se o dono da arma pode fazer mais uma ação (golpe, tiro) agora.</summary>
+    protected bool ServerAllowAction(float minInterval, int burst = 4)
+    {
+        minInterval = Mathf.Max(0.01f, minInterval);
+        float now = Time.time;
+        if (serverActionTokens < 0f) { serverActionTokens = burst; serverTokensUpdatedAt = now; }
+
+        serverActionTokens = Mathf.Min(burst, serverActionTokens + (now - serverTokensUpdatedAt) / minInterval);
+        serverTokensUpdatedAt = now;
+
+        if (serverActionTokens < 1f) return false;
+        serverActionTokens -= 1f;
+        return true;
+    }
+
+    /// <summary>Posição do jogador dono da arma, para as verificações de distância do servidor.</summary>
+    protected Vector3 AttackerPosition => ignoreRoot != null ? ignoreRoot.position : transform.position;
+
+    /// <summary>NetworkObject do alvo, ou null se o alvo não estiver na rede (só existe de verdade no servidor).</summary>
+    protected static NetworkObject FindNetworkObject(IDamageable target)
+    {
+        var component = target as Component;
+        NetworkObject netObj = component != null ? component.GetComponentInParent<NetworkObject>() : null;
+        return netObj != null && netObj.IsSpawned ? netObj : null;
+    }
+
+    private static readonly List<Collider> colliderLookup = new List<Collider>();
+
+    /// <summary>Colliders não viajam pela rede: encontra-o pelo nome dentro do alvo.</summary>
+    protected static Collider FindColliderByName(NetworkObject netObj, string colliderName)
+    {
+        if (netObj == null || string.IsNullOrEmpty(colliderName)) return null;
+        netObj.GetComponentsInChildren(false, colliderLookup);
+        foreach (Collider c in colliderLookup)
+            if (c.name == colliderName) return c;
+        return null;
+    }
+
+    /// <summary>Resolve o alvo de um hit reportado por um cliente.</summary>
+    protected static IDamageable ResolveReportedTarget(NetworkObject netObj, string colliderName, out Collider col)
+    {
+        col = FindColliderByName(netObj, colliderName);
+        return col != null ? FindDamageable(col) : netObj.GetComponentInChildren<IDamageable>();
+    }
+
     // ---------------------------------------------------------------- Hit helpers
     public static IDamageable FindDamageable(Collider col)
     {
@@ -420,13 +474,19 @@ public abstract class Weapon : NetworkBehaviour
 
     protected void DealDamage(IDamageable target, RaycastHit hit, Vector3 dir, float damage, DamageType type)
     {
+        DealDamage(target, hit.point, hit.collider, dir, damage, type);
+    }
+
+    /// <summary>Same as above, for hits reported over the network (there is no RaycastHit on the server).</summary>
+    protected void DealDamage(IDamageable target, Vector3 point, Collider collider, Vector3 dir, float damage, DamageType type)
+    {
         target.TakeDamage(new DamageInfo
         {
             damage = damage,
-            point = hit.point,
+            point = point,
             direction = dir,
             force = dir * BaseData.impactForce,
-            collider = hit.collider,
+            collider = collider,
             source = this,
             type = type
         });
