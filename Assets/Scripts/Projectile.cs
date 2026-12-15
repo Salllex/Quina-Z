@@ -52,6 +52,7 @@ public class Projectile : NetworkBehaviour
 
     private ProjectileData data;
     private Vector3 velocity;
+    private float damageMultiplier = 1f;
     private Transform ignoreRoot;
     private Weapon source;
     private LayerMask mask;
@@ -70,6 +71,8 @@ public class Projectile : NetworkBehaviour
     public bool IsFinished => finished;
     /// <summary>Já parou (espetado, em repouso ou acabado): um hit reportado já não o pode desviar.</summary>
     public bool HasStopped => finished || stuck || resting;
+    /// <summary>Dano de impacto real deste projétil (com a tensão do arco).</summary>
+    public float ImpactDamage => data != null ? data.damage * damageMultiplier : 0f;
 
     // Stuck in a moving target (zombie bone): the pose is kept relative to it
     private bool following;
@@ -132,9 +135,12 @@ public class Projectile : NetworkBehaviour
     }
 
     /// <summary>Called by the weapon, on the server, right after spawning.</summary>
-    public void Launch(ProjectileData projectileData, Vector3 startVelocity, Transform ignore, Weapon fromWeapon, LayerMask hitMask)
+    /// <param name="damageScale">Multiplica o dano de impacto (ex.: arco pouco esticado). Não afeta explosões.</param>
+    public void Launch(ProjectileData projectileData, Vector3 startVelocity, Transform ignore, Weapon fromWeapon, LayerMask hitMask,
+                       float damageScale = 1f)
     {
         data = projectileData;
+        damageMultiplier = damageScale;
         velocity = startVelocity;
         ignoreRoot = ignore;
         source = fromWeapon;
@@ -326,7 +332,7 @@ public class Projectile : NetworkBehaviour
             {
                 target.TakeDamage(new DamageInfo
                 {
-                    damage = data.damage,
+                    damage = data.damage * damageMultiplier,
                     point = hitPoint,
                     direction = dir,
                     force = dir * data.impactForce,

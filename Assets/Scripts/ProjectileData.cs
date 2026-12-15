@@ -108,6 +108,23 @@ public class ProjectileData : WeaponData
     [Tooltip("Time after pressing attack before you can use it again (nocking an arrow, drawing a new grenade).")]
     public float cooldown = 1f;
 
+    [Header("Segurar para esticar (arco)")]
+    [Tooltip("Segurar o botão estica o arco e largar dispara. A animação de disparo pára no momento de largar " +
+             "(Release Delay) e fica assim enquanto o botão estiver carregado. A força cresce até Release Delay.")]
+    public bool holdToDraw = false;
+    [Tooltip("Abaixo desta fração da tensão máxima, largar não dispara: o arco volta a ser levantado e a flecha fica.")]
+    [Range(0f, 1f)] public float minDrawFraction = 0.3f;
+    [Tooltip("Velocidade da flecha com a tensão mínima, em fração da velocidade total.")]
+    [Range(0.05f, 1f)] public float minDrawSpeedFactor = 0.45f;
+    [Tooltip("Dano com a tensão mínima, em fração do dano total.")]
+    [Range(0f, 1f)] public float minDrawDamageFactor = 0.4f;
+    [Tooltip("Segundos com o arco totalmente esticado antes de a mira começar a tremer (cansaço).")]
+    public float steadyHoldTime = 2.5f;
+    [Tooltip("Dispersão extra (graus) que o cansaço junta por cada segundo a mais.")]
+    public float fatigueSpreadPerSecond = 0.6f;
+    [Tooltip("Limite da dispersão extra por cansaço (graus).")]
+    public float maxFatigueSpread = 2.5f;
+
     [Header("Reload between shots (crossbow, bow...)")]
     [Tooltip("After each shot the weapon is empty and nocks the next arrow with a Reload animation. Switching away " +
              "mid-reload cancels it: you come back to the empty weapon, which reloads again. " +

@@ -58,6 +58,7 @@ MonoBehaviour:
   redrawAfterThrow: 0
   releaseDelay: 1.17
   cooldown: 0.05
+  holdToDraw: 1
   requiresReload: 1
   reloadTime: 1.67
   reloadSound: {fileID: 8300000, guid: 24dff20a547045c45bc3150082aaade2, type: 3}

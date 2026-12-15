@@ -31,6 +31,7 @@ public class WeaponProjectile : Weapon
         public Projectile projectile;
         public float launchedAt;
         public int hits;
+        public float damageFactor;
     }
     private readonly Dictionary<int, ServerLaunchInfo> serverLaunches = new Dictionary<int, ServerLaunchInfo>();
     private readonly List<int> expiredLaunches = new List<int>();
@@ -38,6 +39,9 @@ public class WeaponProjectile : Weapon
     protected override void ResetState()
     {
         isThrowing = false;
+        // Trocar de arma a meio de esticar o arco não pode deixar o Animator nem o som parados
+        if (animator != null) animator.speed = 1f;
+        if (audioSource != null) audioSource.UnPause();
     }
 
     // With 'Requires Reload' one item is "loaded" (AmmoInMagazine, 0 or 1) and the rest are in ReserveAmmo.
@@ -125,7 +129,97 @@ public class WeaponProjectile : Weapon
         if (!mouse.leftButton.wasPressedThisFrame) return;
         if (Time.time < nextFireTime || !HasShot) return;
 
-        StartCoroutine(ThrowRoutine());
+        StartCoroutine(data.holdToDraw ? BowDrawRoutine() : ThrowRoutine());
+    }
+
+    // ---------------------------------------------------------------- Segurar para esticar (arco)
+    /// <summary>
+    /// Segurar estica o arco; largar dispara. A animação de disparo corre até ao momento de largar
+    /// (releaseDelay) e fica parada aí enquanto o botão estiver carregado. A força (velocidade e dano)
+    /// é a fração esticada. Largar abaixo de minDrawFraction cancela e volta a levantar o arco.
+    /// Ficar muito tempo esticado aumenta a dispersão (cansaço).
+    /// </summary>
+    private IEnumerator BowDrawRoutine()
+    {
+        isThrowing = true;
+
+        SetTrigger(fireTrigger);
+        PlaySound(data.attackSound);
+
+        float fullDraw = Mathf.Max(0.01f, data.releaseDelay);
+        float start = Time.time;
+        bool frozen = false;
+
+        while (true)
+        {
+            var mouse = Mouse.current;
+            if (mouse == null || !mouse.leftButton.isPressed) break;
+
+            // Totalmente esticado: congela a animação no ponto de largar
+            if (!frozen && Time.time - start >= fullDraw)
+            {
+                frozen = true;
+                if (animator != null) animator.speed = 0f;
+                if (audioSource != null) audioSource.Pause();   // o som da corda espera pelo largar
+            }
+            yield return null;
+        }
+
+        float heldFor = Time.time - start;
+        float power = Mathf.Clamp01(heldFor / fullDraw);
+
+        if (power < data.minDrawFraction || !HasShot)
+        {
+            // Pouco esticado: não dispara, levanta o arco outra vez (a flecha continua carregada)
+            if (animator != null) animator.speed = 1f;
+            if (audioSource != null) audioSource.Stop();
+            PlayDraw();
+            nextFireTime = Time.time + data.cooldown;
+            isThrowing = false;
+            yield break;
+        }
+
+        // Largou antes do fim: salta a animação para o momento de largar, para a corda soltar já
+        if (!frozen) JumpAnimationToRelease(fullDraw);
+        if (animator != null) animator.speed = 1f;
+        if (frozen && audioSource != null) audioSource.UnPause();
+
+        float fatigue = Mathf.Max(0f, heldFor - fullDraw - data.steadyHoldTime);
+        float extraSpread = Mathf.Min(data.maxFatigueSpread, fatigue * data.fatigueSpreadPerSecond);
+
+        if (data.requiresReload) AmmoInMagazine--;
+        else ReserveAmmo--;
+        Launch(power, extraSpread);
+        RaiseFired();
+        RaiseAmmoChanged();
+
+        nextFireTime = Time.time + data.cooldown;
+        if (data.cooldown > 0f)
+            yield return new WaitForSeconds(data.cooldown);
+
+        isThrowing = false;
+    }
+
+    private void JumpAnimationToRelease(float releaseSeconds)
+    {
+        if (animator == null || animator.IsInTransition(0)) return;
+
+        AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(0);
+        if (state.length <= 0.01f) return;
+
+        animator.Play(state.fullPathHash, 0, Mathf.Clamp01(releaseSeconds / state.length));
+    }
+
+    /// <summary>Tensão do arco (0 a 1) convertida em fatores de velocidade e dano. Armas sem tensão: sempre 1.</summary>
+    private void DrawFactors(float power, out float speedFactor, out float damageFactor)
+    {
+        speedFactor = 1f;
+        damageFactor = 1f;
+        if (!data.holdToDraw) return;
+
+        float t = Mathf.InverseLerp(data.minDrawFraction, 1f, Mathf.Clamp01(power));
+        speedFactor = Mathf.Lerp(data.minDrawSpeedFactor, 1f, t);
+        damageFactor = Mathf.Lerp(data.minDrawDamageFactor, 1f, t);
     }
 
     private IEnumerator ReloadRoutine()
@@ -202,25 +296,31 @@ public class WeaponProjectile : Weapon
         if (clip != null) AudioSource.PlayClipAtPoint(clip, point);
     }
 
-    private void Launch()
+    /// <param name="power">Tensão do arco, de 0 a 1 (1 = força total; armas sem tensão usam sempre 1).</param>
+    /// <param name="extraSpread">Dispersão extra em graus (cansaço de segurar o arco).</param>
+    private void Launch(float power = 1f, float extraSpread = 0f)
     {
         // Angle upwards a bit (grenades), then add spread
         Quaternion rotation = aimOrigin.rotation * Quaternion.Euler(-data.launchUpAngle, 0f, 0f);
-        Vector3 dir = ApplySpread(rotation, data.spread);
+        Vector3 dir = ApplySpread(rotation, data.spread + extraSpread);
         Vector3 origin = launchPoint != null ? launchPoint.position : aimOrigin.position;
 
         if (RunsOnServer)
         {
-            ServerLaunch(origin, dir);
+            ServerLaunch(origin, dir, power);
             return;
         }
 
         // Cliente: o servidor lança o projétil verdadeiro, mas os alvos são decididos aqui, contra o que este jogador vê
         bool ownerDecides = OwnerDecidesTargets;
         int launchId = ++launchCounter;
-        LaunchServerRpc(origin, dir, launchId, ownerDecides);
+        LaunchServerRpc(origin, dir, power, launchId, ownerDecides);
 
-        if (ownerDecides) StartHitProbe(origin, dir * data.projectileSpeed, launchId);
+        if (ownerDecides)
+        {
+            DrawFactors(power, out float speedFactor, out _);
+            StartHitProbe(origin, dir * data.projectileSpeed * speedFactor, launchId);
+        }
     }
 
     /// <summary>
@@ -250,9 +350,9 @@ public class WeaponProjectile : Weapon
     }
 
     [Rpc(SendTo.Server)]
-    private void LaunchServerRpc(Vector3 origin, Vector3 dir, int launchId, bool ownerDecides)
+    private void LaunchServerRpc(Vector3 origin, Vector3 dir, float power, int launchId, bool ownerDecides)
     {
-        ServerLaunch(origin, dir, launchId, ownerDecides);
+        ServerLaunch(origin, dir, power, launchId, ownerDecides);
     }
 
     /// <summary>
@@ -284,7 +384,8 @@ public class WeaponProjectile : Weapon
         if (alive && projectile.ServerForceTargetHit(col, point, dir)) return;
 
         // O projétil do servidor já tinha parado (ex.: espetou-se na parede atrás do alvo): aplica só o dano
-        if (data.damage > 0f) DealDamage(target, point, col, dir, data.damage, DamageType.Projectile);
+        float damage = projectile != null ? projectile.ImpactDamage : data.damage * info.damageFactor;
+        if (damage > 0f) DealDamage(target, point, col, dir, damage, DamageType.Projectile);
     }
 
     private void ForgetOldLaunches()
@@ -296,7 +397,7 @@ public class WeaponProjectile : Weapon
         foreach (int id in expiredLaunches) serverLaunches.Remove(id);
     }
 
-    private void ServerLaunch(Vector3 origin, Vector3 dir, int launchId = -1, bool ownerDecides = false)
+    private void ServerLaunch(Vector3 origin, Vector3 dir, float power = 1f, int launchId = -1, bool ownerDecides = false)
     {
         if (data.projectilePrefab == null)
         {
@@ -314,14 +415,19 @@ public class WeaponProjectile : Weapon
             return;
         }
 
-        projectile.Launch(data, dir * data.projectileSpeed, ignoreRoot, this, HitMaskValue);
+        // Tensão do arco: entre o mínimo configurado e a força total
+        DrawFactors(power, out float speedFactor, out float damageFactor);
+        projectile.Launch(data, dir * data.projectileSpeed * speedFactor, ignoreRoot, this, HitMaskValue, damageFactor);
 
         if (ownerDecides && launchId >= 0)
         {
             projectile.OwnerReportsTargets = true; // atravessa os alvos: quem decide é o atirador
             projectile.LaunchId = launchId;
             ForgetOldLaunches();
-            serverLaunches[launchId] = new ServerLaunchInfo { projectile = projectile, launchedAt = Time.time };
+            serverLaunches[launchId] = new ServerLaunchInfo
+            {
+                projectile = projectile, launchedAt = Time.time, damageFactor = damageFactor
+            };
         }
 
         // In multiplayer the projectile is spawned over the network so everyone sees it
