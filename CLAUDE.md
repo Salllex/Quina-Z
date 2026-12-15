@@ -6,7 +6,7 @@ no final do jogo, armas modernas. Até 4 jogadores, com um deles como host.
 ## Stack
 - Unity **6000.6.2f1** (Unity 6.6). Não fazer upgrade da versão sem pedir.
 - URP, Input System (`Assets/Inputs/PlayerInputActions.cs` é gerado: não editar à mão).
-- Netcode for GameObjects 2.14 com Unity Relay (`NetworkMenu.cs`). Também há ligação direta por IP.
+- Netcode for GameObjects 2.14 com Unity Relay (`NetworkMenu.cs`, região configurável em `relayRegion`). Também há ligação direta por IP.
 - Multiplayer Play Mode para testar host e clientes na mesma máquina.
 
 ## Estrutura
@@ -24,11 +24,14 @@ no final do jogo, armas modernas. Até 4 jogadores, com um deles como host.
 
 ## Modelo de rede (importante)
 - O jogador tem **autoridade sobre a própria posição** (`NetworkTransform` com AuthorityMode Owner). O host vê os clientes com atraso, e os clientes veem os zombies interpolados, ou seja, no passado.
-- Por isso, nas interações de curto alcance, **decide quem é afetado, e o host só valida**:
+- Por isso, **decide quem é afetado (ou quem ataca), e o host só valida**:
   - **Melee** (`WeaponMelee`): o atacante deteta o hit localmente, dá o feedback logo e envia `MeleeHitServerRpc(alvo, nome do collider, …)`. O host verifica o dono da arma, o ritmo dos golpes, a distância com folga e que há só um dano por alvo por golpe.
-  - **Ataques de zombies** (`ZombieAI.ResolveHit`): se o alvo é o jogador do host, o servidor decide logo. Se é um cliente, o servidor envia `PlayerHealth.ZombieAttackRpc` ao dono. O dono verifica a distância com a sua posição real e responde com `ConfirmZombieHitRpc`. Por fim, `ZombieAI.ServerConfirmHit` valida com folga e aplica o dano.
+  - **Armas de fogo** (`WeaponFirearm`): o atirador faz o raycast (`LocalFire`, com penetração e queda de dano) e envia cada hit com `BulletHitServerRpc`. O host limita os hits por disparo (chumbos x penetrações), o ritmo de tiro, a distância e o dano máximo. Os buracos de bala aparecem logo no atirador e chegam aos outros por RPC.
+  - **Projéteis de impacto** (`WeaponProjectile` + `ProjectileHitProbe`): o servidor continua a lançar e a simular o projétil verdadeiro (visual, espetar, apanhar flechas, explosões). Quando o atirador é um cliente, esse projétil atravessa os alvos (`Projectile.OwnerReportsTargets`), e quem decide os alvos é uma sonda local invisível com o mesmo voo. Os hits vão por `WeaponManager.ReportProjectileHitRpc`, que está sempre ativo, para a arma `ServerProjectileHit` e `Projectile.ServerForceTargetHit`. As granadas que ressaltam ficam com o servidor.
+  - **Ataques de zombies** (`ZombieAI.ResolveHit`, também usado pela cabeçada e pela charge do `CamelAI`): se o alvo é o jogador do host, o servidor decide logo. Se é um cliente, o servidor envia `PlayerHealth.ZombieAttackRpc` ao dono. O dono verifica a distância com a sua posição real e responde com `ConfirmZombieHitRpc`. Por fim, `ZombieAI.ServerConfirmHit` valida com folga. As subclasses podem recusar com `AcceptConfirmedHit`: por exemplo, a charge só acerta uma vez por jogador.
+- O ritmo das ações reportadas é validado com `Weapon.ServerAllowAction`, um balde de fichas tolerante ao jitter da rede.
 - Num co-op PvE a batota não é prioridade, por isso a sensação de jogo para quem não é host pesa mais.
-- **Ainda com autoridade no host:** `WeaponFirearm` (o cliente envia origem e direção com `FireServerRpc`), os projéteis e a charge do `CamelAI`. O próximo passo é aplicar-lhes o mesmo modelo.
+- **Ainda com autoridade no host:** as explosões (por raio) e as granadas que ressaltam.
 - Colliders não viajam pela rede. Identificam-se por `NetworkObjectReference` mais o nome do collider ou do osso.
 
 ## Convenções

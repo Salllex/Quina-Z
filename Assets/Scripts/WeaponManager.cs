@@ -142,6 +142,22 @@ public class WeaponManager : NetworkBehaviour
         }
     }
 
+    /// <summary>
+    /// Hit de um projétil decidido no PC do atirador (ProjectileHitProbe). Passa por aqui, e não pela arma,
+    /// porque o WeaponManager está sempre ativo: a arma pode já ter sido guardada quando a flecha acerta.
+    /// </summary>
+    [Rpc(SendTo.Server)]
+    public void ReportProjectileHitRpc(NetworkObjectReference weaponRef, int launchId, NetworkObjectReference targetRef,
+                                       string colliderName, Vector3 point, Vector3 dir, RpcParams rpcParams = default)
+    {
+        if (rpcParams.Receive.SenderClientId != OwnerClientId) return;
+        if (!weaponRef.TryGet(out NetworkObject weaponObj)) return;
+
+        WeaponProjectile weapon = weaponObj.GetComponent<WeaponProjectile>();
+        if (weapon != null)
+            weapon.ServerProjectileHit(rpcParams.Receive.SenderClientId, launchId, targetRef, colliderName, point, dir);
+    }
+
     [Rpc(SendTo.Server)]
     private void RequestSwapServerRpc(int slotIndex)
     {

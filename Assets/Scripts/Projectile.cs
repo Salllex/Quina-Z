@@ -9,6 +9,11 @@ using UnityEngine;
 /// Multiplayer prefab setup: add a NetworkObject and a NetworkTransform (server authoritative),
 /// and register the prefab in the NetworkManager's prefab list.
 /// Without networking it just works as a normal object.
+///
+/// Rede (autoridade no cliente): quando quem dispara é um cliente, o projétil do servidor atravessa os alvos
+/// (OwnerReportsTargets). Quem decide em que alvo acertou é o atirador, com um ProjectileHitProbe local que
+/// simula o mesmo voo contra o que ele vê. O servidor recebe o hit e chama ServerForceTargetHit, que faz
+/// o mesmo que um impacto normal (dano, espetar no alvo, explodir, atravessar).
 /// </summary>
 public class Projectile : NetworkBehaviour
 {
@@ -57,6 +62,14 @@ public class Projectile : NetworkBehaviour
     private readonly HashSet<IDamageable> damaged = new HashSet<IDamageable>();
 
     private Vector3 angularVelocity; // world space, degrees per second
+
+    /// <summary>Só no servidor: os alvos são reportados pelo atirador (cliente); o voo do servidor atravessa-os.</summary>
+    public bool OwnerReportsTargets { get; set; }
+    /// <summary>Só no servidor: número do disparo, para a arma encontrar este projétil quando o hit chega.</summary>
+    public int LaunchId { get; set; }
+    public bool IsFinished => finished;
+    /// <summary>Já parou (espetado, em repouso ou acabado): um hit reportado já não o pode desviar.</summary>
+    public bool HasStopped => finished || stuck || resting;
 
     // Stuck in a moving target (zombie bone): the pose is kept relative to it
     private bool following;
@@ -205,7 +218,7 @@ public class Projectile : NetworkBehaviour
         if (Sweep(dir, length, out RaycastHit hit))
         {
             transform.position += dir * Mathf.Max(0f, hit.distance - SkinWidth); // up to the surface, minus the skin
-            HandleHit(hit, dir);
+            HandleHit(hit.collider, hit.point, hit.normal, dir);
         }
         else
         {
@@ -265,6 +278,7 @@ public class Projectile : NetworkBehaviour
 
             IDamageable target = Weapon.FindDamageable(h.collider);
             if (target != null && damaged.Contains(target)) continue;                      // already hit this one
+            if (target != null && OwnerReportsTargets) continue;                           // o atirador é que decide
 
             if (h.distance < bestDistance)
             {
@@ -277,15 +291,32 @@ public class Projectile : NetworkBehaviour
     }
 
     // ---------------------------------------------------------------- Hits
-    private void HandleHit(RaycastHit hit, Vector3 dir)
+    /// <summary>
+    /// Só no servidor. O atirador (cliente) reportou que, no ecrã dele, este projétil acertou em 'col'.
+    /// Leva o projétil até ao ponto e trata o impacto como se o voo do servidor o tivesse encontrado.
+    /// Devolve false se o projétil já tinha parado (a arma aplica então o dano diretamente).
+    /// </summary>
+    public bool ServerForceTargetHit(Collider col, Vector3 point, Vector3 dir)
     {
-        Vector3 normal = hit.normal == Vector3.zero ? -dir : hit.normal;
-        DebugPoint(hit.point, Color.yellow); // every impact
-        IDamageable target = Weapon.FindDamageable(hit.collider);
+        if (HasStopped || col == null) return false;
+
+        IDamageable target = Weapon.FindDamageable(col);
+        if (target == null || damaged.Contains(target)) return false;
+
+        transform.position += point - CenterWorld;
+        HandleHit(col, point, -dir, dir);
+        return true;
+    }
+
+    private void HandleHit(Collider hitCollider, Vector3 hitPoint, Vector3 hitNormal, Vector3 dir)
+    {
+        Vector3 normal = hitNormal == Vector3.zero ? -dir : hitNormal;
+        DebugPoint(hitPoint, Color.yellow); // every impact
+        IDamageable target = Weapon.FindDamageable(hitCollider);
 
         // Impact sound: one for enemies, one for everything else (the speed is still the one before any bounce)
         if (velocity.magnitude >= data.minHitSoundSpeed)
-            PlayHitSound(target != null, hit.point);
+            PlayHitSound(target != null, hitPoint);
 
         if (target != null)
         {
@@ -296,10 +327,10 @@ public class Projectile : NetworkBehaviour
                 target.TakeDamage(new DamageInfo
                 {
                     damage = data.damage,
-                    point = hit.point,
+                    point = hitPoint,
                     direction = dir,
                     force = dir * data.impactForce,
-                    collider = hit.collider,
+                    collider = hitCollider,
                     source = source,
                     type = DamageType.Projectile
                 });
@@ -307,7 +338,7 @@ public class Projectile : NetworkBehaviour
 
             if (data.explosionTrigger == ExplosionTrigger.OnImpact)
             {
-                Explode(hit.point + normal * 0.1f);
+                Explode(hitPoint + normal * 0.1f);
                 return;
             }
 
@@ -319,7 +350,7 @@ public class Projectile : NetworkBehaviour
 
             // A bouncing grenade just bounces off the zombie. Arrows / spears stick in it and move with it.
             if (data.bounciness > 0f) Bounce(normal);
-            else if (data.stickInTargets) StickToTarget(hit, dir);
+            else if (data.stickInTargets) StickToTarget(hitCollider, dir);
             else Finish();
             return;
         }
@@ -327,7 +358,7 @@ public class Projectile : NetworkBehaviour
         // Wall / floor / prop
         if (data.explosionTrigger == ExplosionTrigger.OnImpact)
         {
-            Explode(hit.point + normal * 0.1f);
+            Explode(hitPoint + normal * 0.1f);
         }
         else if (data.bounciness > 0f)
         {
@@ -372,12 +403,12 @@ public class Projectile : NetworkBehaviour
         SetRetrievable(true);
     }
 
-    private void StickToTarget(RaycastHit hit, Vector3 dir)
+    private void StickToTarget(Collider hitCollider, Vector3 dir)
     {
         Stick(dir);
 
         // Remember where on the bone it sits, and follow that bone from now on
-        followTarget = hit.collider.transform;
+        followTarget = hitCollider.transform;
         followLocalPos = followTarget.InverseTransformPoint(transform.position);
         followLocalRot = Quaternion.Inverse(followTarget.rotation) * transform.rotation;
         following = true;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -22,6 +23,17 @@ public class WeaponProjectile : Weapon
 
     private float nextFireTime;
     private bool isThrowing;
+
+    // Rede: projéteis de clientes cujos alvos são decididos pelo atirador (ver ProjectileHitProbe)
+    private int launchCounter;
+    private struct ServerLaunchInfo
+    {
+        public Projectile projectile;
+        public float launchedAt;
+        public int hits;
+    }
+    private readonly Dictionary<int, ServerLaunchInfo> serverLaunches = new Dictionary<int, ServerLaunchInfo>();
+    private readonly List<int> expiredLaunches = new List<int>();
 
     protected override void ResetState()
     {
@@ -198,18 +210,93 @@ public class WeaponProjectile : Weapon
         Vector3 origin = launchPoint != null ? launchPoint.position : aimOrigin.position;
 
         if (RunsOnServer)
+        {
             ServerLaunch(origin, dir);
-        else
-            LaunchServerRpc(origin, dir);
+            return;
+        }
+
+        // Cliente: o servidor lança o projétil verdadeiro, mas os alvos são decididos aqui, contra o que este jogador vê
+        bool ownerDecides = OwnerDecidesTargets;
+        int launchId = ++launchCounter;
+        LaunchServerRpc(origin, dir, launchId, ownerDecides);
+
+        if (ownerDecides) StartHitProbe(origin, dir * data.projectileSpeed, launchId);
+    }
+
+    /// <summary>
+    /// Projéteis de impacto direto (flechas, virotes, lanças, granadas de impacto) usam autoridade do atirador.
+    /// Granadas que ressaltam ficam com o servidor: o que conta nelas é a explosão, de raio grande.
+    /// </summary>
+    private bool OwnerDecidesTargets =>
+        data.bounciness <= 0f && (data.damage > 0f || data.explosionTrigger == ExplosionTrigger.OnImpact);
+
+    private void StartHitProbe(Vector3 origin, Vector3 startVelocity, int launchId)
+    {
+        Projectile prefabProjectile = data.projectilePrefab != null ? data.projectilePrefab.GetComponent<Projectile>() : null;
+        float radius = prefabProjectile != null ? prefabProjectile.collisionRadius : 0.1f;
+        int maxTargets = data.explosionTrigger == ExplosionTrigger.OnImpact ? 1 : data.pierceTargets + 1;
+
+        WeaponManager manager = GetComponentInParent<WeaponManager>(true);
+        NetworkObjectReference weaponRef = NetworkObject;
+
+        ProjectileHitProbe.Launch(origin, startVelocity, data.gravityScale, radius, HitMaskValue, ignoreRoot,
+            data.lifetime, maxTargets, (target, col, point, dir) =>
+            {
+                NetworkObject targetObj = FindNetworkObject(target);
+                if (manager == null || targetObj == null) return;
+                // Passa pelo WeaponManager (sempre ativo): a arma pode já ter sido guardada quando o hit acontece
+                manager.ReportProjectileHitRpc(weaponRef, launchId, targetObj, col != null ? col.name : "", point, dir);
+            });
     }
 
     [Rpc(SendTo.Server)]
-    private void LaunchServerRpc(Vector3 origin, Vector3 dir)
+    private void LaunchServerRpc(Vector3 origin, Vector3 dir, int launchId, bool ownerDecides)
     {
-        ServerLaunch(origin, dir);
+        ServerLaunch(origin, dir, launchId, ownerDecides);
     }
 
-    private void ServerLaunch(Vector3 origin, Vector3 dir)
+    /// <summary>
+    /// Só no servidor (chamado pelo WeaponManager). O atirador diz que o projétil 'launchId' acertou num alvo.
+    /// </summary>
+    public void ServerProjectileHit(ulong senderClientId, int launchId, NetworkObjectReference targetRef,
+                                    string colliderName, Vector3 point, Vector3 dir)
+    {
+        if (!IsServer || senderClientId != OwnerClientId) return;
+        if (!serverLaunches.TryGetValue(launchId, out ServerLaunchInfo info)) return; // disparo desconhecido ou antigo
+
+        int maxTargets = data.explosionTrigger == ExplosionTrigger.OnImpact ? 1 : data.pierceTargets + 1;
+        if (info.hits >= maxTargets) return;
+
+        if (!targetRef.TryGet(out NetworkObject targetObj)) return;
+        IDamageable target = ResolveReportedTarget(targetObj, colliderName, out Collider col);
+        if (target == null) return;
+
+        dir = dir.normalized;
+        Projectile projectile = info.projectile;
+        bool alive = projectile != null && !projectile.HasStopped;
+
+        // O projétil do servidor vai no mesmo caminho, um pouco mais à frente (chegou ao servidor antes do hit)
+        if (alive && Vector3.Distance(point, projectile.Center) > data.projectileSpeed * 0.6f + 5f) return;
+
+        info.hits++;
+        serverLaunches[launchId] = info;
+
+        if (alive && projectile.ServerForceTargetHit(col, point, dir)) return;
+
+        // O projétil do servidor já tinha parado (ex.: espetou-se na parede atrás do alvo): aplica só o dano
+        if (data.damage > 0f) DealDamage(target, point, col, dir, data.damage, DamageType.Projectile);
+    }
+
+    private void ForgetOldLaunches()
+    {
+        expiredLaunches.Clear();
+        float maxAge = data.lifetime + 3f;
+        foreach (var pair in serverLaunches)
+            if (Time.time - pair.Value.launchedAt > maxAge) expiredLaunches.Add(pair.Key);
+        foreach (int id in expiredLaunches) serverLaunches.Remove(id);
+    }
+
+    private void ServerLaunch(Vector3 origin, Vector3 dir, int launchId = -1, bool ownerDecides = false)
     {
         if (data.projectilePrefab == null)
         {
@@ -228,6 +315,14 @@ public class WeaponProjectile : Weapon
         }
 
         projectile.Launch(data, dir * data.projectileSpeed, ignoreRoot, this, HitMaskValue);
+
+        if (ownerDecides && launchId >= 0)
+        {
+            projectile.OwnerReportsTargets = true; // atravessa os alvos: quem decide é o atirador
+            projectile.LaunchId = launchId;
+            ForgetOldLaunches();
+            serverLaunches[launchId] = new ServerLaunchInfo { projectile = projectile, launchedAt = Time.time };
+        }
 
         // In multiplayer the projectile is spawned over the network so everyone sees it
         NetworkManager manager = NetworkManager.Singleton;

@@ -41,11 +41,7 @@ public class WeaponMelee : Weapon
 
     // Só no servidor: validação dos hits que os clientes reportam
     private int serverSwingId = -1;
-    private float serverSwingStartTime = -999f;
     private readonly HashSet<IDamageable> serverHitThisSwing = new HashSet<IDamageable>();
-
-    // Cache para encontrar um collider pelo nome dentro do alvo (colliders não viajam pela rede)
-    private static readonly List<Collider> colliderBuffer = new List<Collider>();
 
     protected override void ResetState()
     {
@@ -166,11 +162,9 @@ public class WeaponMelee : Weapon
             return;
         }
 
-        var component = target as Component;
-        NetworkObject netObj = component != null ? component.GetComponentInParent<NetworkObject>() : null;
-
         // Alvos sem NetworkObject só existem de verdade no servidor (ex.: WellExplosionTarget, que ignora melee)
-        if (netObj == null || !netObj.IsSpawned) return;
+        NetworkObject netObj = FindNetworkObject(target);
+        if (netObj == null) return;
 
         MeleeHitServerRpc(netObj, hit.collider != null ? hit.collider.name : "", hit.point, dir, swingId);
     }
@@ -186,8 +180,7 @@ public class WeaponMelee : Weapon
         // O alvo pode já ter desaparecido (ex.: outro jogador matou-o entretanto)
         if (!targetRef.TryGet(out NetworkObject netObj)) return;
 
-        Collider col = FindColliderByName(netObj, colliderName);
-        IDamageable target = col != null ? FindDamageable(col) : netObj.GetComponentInChildren<IDamageable>();
+        IDamageable target = ResolveReportedTarget(netObj, colliderName, out Collider col);
         if (target == null) return;
 
         ServerApplyHit(target, col, point, dir.normalized, swingId);
@@ -201,12 +194,9 @@ public class WeaponMelee : Weapon
         if (swingId != serverSwingId)
         {
             if (swingId < serverSwingId) return; // golpe antigo, já ultrapassado
-
-            float minGap = (data.hitDelay + data.swingDuration + data.cooldown) * 0.5f;
-            if (Time.time - serverSwingStartTime < minGap) return;
+            if (!ServerAllowAction(data.hitDelay + data.swingDuration + data.cooldown)) return;
 
             serverSwingId = swingId;
-            serverSwingStartTime = Time.time;
             serverHitThisSwing.Clear();
         }
 
@@ -217,23 +207,12 @@ public class WeaponMelee : Weapon
         Vector3 targetPos = col != null ? col.bounds.center
                           : targetComponent != null ? targetComponent.transform.position
                           : point;
-        Vector3 attackerPos = ignoreRoot != null ? ignoreRoot.position : transform.position;
-        if (Vector3.Distance(attackerPos, targetPos) > data.range + serverRangeSlack) return;
+        if (Vector3.Distance(AttackerPosition, targetPos) > data.range + serverRangeSlack) return;
 
         if (!serverHitThisSwing.Add(target)) return; // um dano por alvo por golpe
 
         float damage = data.damage * (OwnerPerks != null ? OwnerPerks.MeleeDamageMultiplier : 1f);
         DealDamage(target, point, col, dir, damage, DamageType.Melee);
-    }
-
-    private static Collider FindColliderByName(NetworkObject netObj, string colliderName)
-    {
-        if (string.IsNullOrEmpty(colliderName)) return null;
-
-        netObj.GetComponentsInChildren(false, colliderBuffer);
-        foreach (Collider c in colliderBuffer)
-            if (c.name == colliderName) return c;
-        return null;
     }
 
     // ---------------------------------------------------------------- Stop swing on hit

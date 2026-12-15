@@ -109,6 +109,10 @@ public class CamelAI : ZombieAI
     private float chargeStart;
     private float chargeEnd;
     private readonly HashSet<PlayerHealth> chargeHits = new HashSet<PlayerHealth>();
+    // Charge com rede: quando o servidor perguntou pela última vez a cada jogador se a charge o apanhou
+    private readonly Dictionary<PlayerHealth, float> chargeAskedAt = new Dictionary<PlayerHealth, float>();
+    private const int ChargeHitTag = 1;
+    private const float ChargeAskInterval = 0.2f;
     private float stunEnd;
     private float windupEnd;
     private float defaultAcceleration;
@@ -324,6 +328,7 @@ public class CamelAI : ZombieAI
 
         mode = Mode.Charging;
         chargeHits.Clear();
+        chargeAskedAt.Clear();
         chargeStart = Time.time;
         chargeEnd = Time.time + chargeMaxTime;
 
@@ -344,8 +349,11 @@ public class CamelAI : ZombieAI
             if (p == null || p.IsDowned || chargeHits.Contains(p)) continue;
             if (FlatDistance(p.transform.position) <= chargeHitRadius && CanReachVertically(p.transform.position))
             {
-                chargeHits.Add(p);
-                p.TakeDamage(new DamageInfo { damage = chargeDamage });
+                // O jogador atacado confirma com a posição real dele (ZombieAI.ResolveHit). Enquanto parecer
+                // estar ao alcance, volta a perguntar de vez em quando; só conta uma vez por charge.
+                if (chargeAskedAt.TryGetValue(p, out float askedAt) && Time.time - askedAt < ChargeAskInterval) continue;
+                chargeAskedAt[p] = Time.time;
+                ResolveHit(p, chargeDamage, chargeHitRadius, ChargeHitTag);
             }
         }
 
@@ -446,6 +454,12 @@ public class CamelAI : ZombieAI
     // ---- Utilitarios
 
     /// <summary>False se o ponto esta num piso diferente (demasiado acima ou abaixo do camelo).</summary>
+    protected override bool AcceptConfirmedHit(PlayerHealth player, int tag)
+    {
+        if (tag != ChargeHitTag) return true;
+        return chargeHits.Add(player); // false se esta charge já o tinha apanhado
+    }
+
     private bool CanReachVertically(Vector3 point)
     {
         return Mathf.Abs(point.y - transform.position.y) <= maxVerticalReach;

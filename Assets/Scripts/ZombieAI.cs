@@ -41,6 +41,7 @@ public class ZombieAI : NetworkBehaviour
         public float damage;
         public float range;
         public float expiresAt;
+        public int tag;
     }
     private readonly List<PendingHit> pendingHits = new List<PendingHit>();
     private int attackCounter;
@@ -155,13 +156,14 @@ public class ZombieAI : NetworkBehaviour
     ///     distância com a sua posição real e o zombie como o vê, e se estiver ao alcance confirma
     ///     (ServerConfirmHit). O host só aplica o dano depois de uma verificação larga.
     /// </summary>
-    protected void ResolveHit(PlayerHealth victim, float damage, float range)
+    /// <param name="tag">Identifica o tipo de golpe (0 = normal) para as subclasses (ex.: a charge do camelo).</param>
+    protected void ResolveHit(PlayerHealth victim, float damage, float range, int tag = 0)
     {
         if (victim == null || victim.IsDowned) return;
 
         if (!IsSpawned || !victim.IsSpawned || victim.IsOwnedByServer)
         {
-            if (FlatDistanceTo(victim) <= range)
+            if (FlatDistanceTo(victim) <= range && AcceptConfirmedHit(victim, tag))
                 victim.TakeDamage(new DamageInfo { damage = damage });
             return;
         }
@@ -175,7 +177,8 @@ public class ZombieAI : NetworkBehaviour
             target = victim,
             damage = damage,
             range = range,
-            expiresAt = Time.time + hitConfirmTimeout
+            expiresAt = Time.time + hitConfirmTimeout,
+            tag = tag
         });
 
         victim.SendZombieAttack(NetworkObject, id, range);
@@ -196,11 +199,18 @@ public class ZombieAI : NetworkBehaviour
             if (Time.time > hit.expiresAt) return;   // resposta demasiado tardia
             if (player.IsDowned) return;
             if (FlatDistanceTo(player) > hit.range + serverHitSlack) return; // muito longe até para o host
+            if (!AcceptConfirmedHit(player, hit.tag)) return;
 
             player.TakeDamage(new DamageInfo { damage = hit.damage });
             return;
         }
     }
+
+    /// <summary>
+    /// Última palavra antes de aplicar um golpe confirmado. As subclasses podem recusá-lo
+    /// (ex.: o camelo só acerta uma vez por charge em cada jogador).
+    /// </summary>
+    protected virtual bool AcceptConfirmedHit(PlayerHealth player, int tag) => true;
 
     private void DropExpiredHits()
     {
