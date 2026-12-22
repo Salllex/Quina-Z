@@ -12,8 +12,8 @@ public class ZombieSpawner : NetworkBehaviour
     public UnityEngine.InputSystem.Key startKey = UnityEngine.InputSystem.Key.B;
 
     [Header("Wave Settings")]
-    [Tooltip("Index 0 is Wave 1. If wave exceeds list, it uses the last number.")]
-    public int[] zombiesPerWave = new int[] { 6, 8, 12, 15, 23, 25, 26, 31 };
+    [Tooltip("Index 0 is Wave 1. If wave exceeds list, it uses the last number plus extraZombiesPerRoundAfterList per extra round.")]
+    public int[] zombiesPerWave = new int[] { 5, 8, 12, 19, 24, 30 };
 
     [Tooltip("Zombies a mais por cada ronda depois do fim da lista acima (antes da escala por jogadores). 0 = fica no último valor.")]
     [Min(0)] public int extraZombiesPerRoundAfterList = 3;
@@ -29,8 +29,9 @@ public class ZombieSpawner : NetworkBehaviour
     [Min(1f)] public float healthGrowthPerRound = 1.08f;
     [Tooltip("Limite do multiplicador de vida. 0 = sem limite.")]
     [Min(0f)] public float maxHealthMultiplier = 0f;
-    [Tooltip("Aplica também a escala de vida aos camelos.")]
-    public bool scaleCamelHealth = true;
+    [Tooltip("Aplica também a escala de vida aos camelos. Desligado por defeito: o número de camelos já sobe com a ronda, " +
+             "e com as duas escalas juntas a ronda 20 tinha 20 camelos com 5x a vida.")]
+    public bool scaleCamelHealth = false;
 
     public GameObject zombiePrefab;
     public int maxZombiesOnMap = 10;
