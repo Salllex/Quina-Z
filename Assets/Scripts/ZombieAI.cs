@@ -265,6 +265,7 @@ public class ZombieAI : NetworkBehaviour
     public virtual void ServerStun(float seconds, Vector3 push)
     {
         if (IsSpawned && !IsServer) return;
+        if (TryGetComponent(out ZombieHealth health) && health.IsDead) return; // o próprio golpe pode tê-lo matado
 
         stunnedUntil = Mathf.Max(stunnedUntil, Time.time + seconds);
         attacking = false;

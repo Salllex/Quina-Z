@@ -30,7 +30,7 @@ MonoBehaviour:
   rayInterval: 0.03
   cooldown: 0.3
   maxTargetsPerSwing: 3
-  holdToAttack: 1
+  holdToAttack: 0
   stopSwingOnHit: 0
   hitEnemySound: {fileID: 8300000, guid: 4e911e3c3e8a22548ad15ba316bd009a, type: 3}
   hitWallSound: {fileID: 8300000, guid: 48862be08778e2f4296b56792bfdaf30, type: 3}

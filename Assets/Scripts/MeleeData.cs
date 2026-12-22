@@ -70,6 +70,8 @@ public class MeleeData : WeaponData
     public float blockAngle = 120f;
     [Tooltip("Começar a bloquear até estes segundos antes do golpe é um parry: dano 0 e o zombie fica atordoado.")]
     public float parryWindow = 0.25f;
+    [Tooltip("Segundos entre tentativas de parry (conta quando se começa a bloquear). Durante o cooldown o bloqueio funciona, mas sem parry.")]
+    [Min(0f)] public float parryCooldown = 1f;
     public AudioClip blockSound;
     public AudioClip parrySound;
 
