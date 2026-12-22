@@ -20,6 +20,12 @@ public class ZombieAI : NetworkBehaviour
     [Tooltip("Segundos que o host espera pela resposta do jogador atacado. Depois disso o golpe conta como falhado.")]
     public float hitConfirmTimeout = 1.5f;
 
+    [Header("Parry")]
+    [Tooltip("Segundos que o zombie fica atordoado quando um jogador lhe faz parry.")]
+    public float parryStunTime = 1.2f;
+    [Tooltip("Metros que o parry empurra o zombie para trás.")]
+    public float parryPushDistance = 0.8f;
+
     protected NavMeshAgent agent;
     private PlayerHealth target;
     private float nextRetarget;
@@ -46,6 +52,10 @@ public class ZombieAI : NetworkBehaviour
     private readonly List<PendingHit> pendingHits = new List<PendingHit>();
     private int attackCounter;
 
+    // Atordoado (parry, empurrão, golpe pesado): não se mexe nem ataca (só no servidor)
+    private float stunnedUntil;
+    public bool IsStunned => Time.time < stunnedUntil;
+
     public override void OnNetworkSpawn()
     {
         agent = GetComponent<NavMeshAgent>();
@@ -62,6 +72,12 @@ public class ZombieAI : NetworkBehaviour
     protected virtual void Update()
     {
         if (agent == null || !agent.enabled) return;
+
+        if (IsStunned)
+        {
+            if (agent.isOnNavMesh) agent.isStopped = true;
+            return;
+        }
 
         // A meio de um ataque: fica parado até a animação acabar (o golpe acontece a meio dela)
         if (attacking)
@@ -163,8 +179,14 @@ public class ZombieAI : NetworkBehaviour
 
         if (!IsSpawned || !victim.IsSpawned || victim.IsOwnedByServer)
         {
-            if (FlatDistanceTo(victim) <= range && AcceptConfirmedHit(victim, tag))
-                victim.TakeDamage(new DamageInfo { damage = damage });
+            if (FlatDistanceTo(victim) > range) return;
+
+            // O jogador do host está neste PC: o bloqueio dele avalia-se aqui mesmo
+            float blockMultiplier = 1f;
+            bool parried = false;
+            if (CanBeBlocked(tag)) victim.EvaluateIncomingMelee(transform.position, out blockMultiplier, out parried);
+
+            ApplyConfirmedHit(victim, damage, tag, blockMultiplier, parried);
             return;
         }
 
@@ -184,8 +206,11 @@ public class ZombieAI : NetworkBehaviour
         victim.SendZombieAttack(NetworkObject, id, range);
     }
 
-    /// <summary>Só no servidor. O jogador atacado confirmou que, no ecrã dele, o golpe 'attackId' acertou.</summary>
-    public void ServerConfirmHit(PlayerHealth player, int attackId)
+    /// <summary>
+    /// Só no servidor. O jogador atacado confirmou que, no ecrã dele, o golpe 'attackId' acertou.
+    /// 'blockMultiplier' (0 a 1) e 'parried' vêm do bloqueio dele (WeaponMelee.EvaluateBlock).
+    /// </summary>
+    public void ServerConfirmHit(PlayerHealth player, int attackId, float blockMultiplier = 1f, bool parried = false)
     {
         if (!IsServer) return;
 
@@ -199,11 +224,63 @@ public class ZombieAI : NetworkBehaviour
             if (Time.time > hit.expiresAt) return;   // resposta demasiado tardia
             if (player.IsDowned) return;
             if (FlatDistanceTo(player) > hit.range + serverHitSlack) return; // muito longe até para o host
-            if (!AcceptConfirmedHit(player, hit.tag)) return;
 
-            player.TakeDamage(new DamageInfo { damage = hit.damage });
+            ApplyConfirmedHit(player, hit.damage, hit.tag, blockMultiplier, parried);
             return;
         }
+    }
+
+    private void ApplyConfirmedHit(PlayerHealth player, float damage, int tag, float blockMultiplier, bool parried)
+    {
+        if (!AcceptConfirmedHit(player, tag)) return;
+
+        if (CanBeBlocked(tag))
+        {
+            if (parried)
+            {
+                OnParried(player);
+                return;
+            }
+            damage *= Mathf.Clamp01(blockMultiplier);
+        }
+
+        if (damage > 0f) player.TakeDamage(new DamageInfo { damage = damage });
+    }
+
+    /// <summary>Golpes que um bloqueio ou parry podem travar. As subclasses podem excluir alguns (ex.: a charge do camelo).</summary>
+    protected virtual bool CanBeBlocked(int tag) => true;
+
+    /// <summary>Só no servidor: um jogador fez parry a este zombie. Por defeito fica atordoado e é empurrado.</summary>
+    protected virtual void OnParried(PlayerHealth by)
+    {
+        Vector3 away = transform.position - by.transform.position;
+        away.y = 0f;
+        ServerStun(parryStunTime, away.sqrMagnitude > 0.0001f ? away.normalized * parryPushDistance : Vector3.zero);
+    }
+
+    /// <summary>
+    /// Só no servidor. Atordoa o zombie durante 'seconds' (não se mexe nem ataca; um ataque a meio é cancelado)
+    /// e empurra-o 'push' metros pela NavMesh. Usado pelo parry, pelo empurrão e pelos golpes pesados.
+    /// </summary>
+    public virtual void ServerStun(float seconds, Vector3 push)
+    {
+        if (IsSpawned && !IsServer) return;
+        if (TryGetComponent(out ZombieHealth health) && health.IsDead) return; // o próprio golpe pode tê-lo matado
+
+        stunnedUntil = Mathf.Max(stunnedUntil, Time.time + seconds);
+        attacking = false;
+        attackHitDone = true;
+        nextAttackTime = Mathf.Max(nextAttackTime, stunnedUntil + 0.3f);
+
+        if (agent != null && agent.enabled && agent.isOnNavMesh)
+        {
+            agent.isStopped = true;
+            if (push.sqrMagnitude > 0.0001f) agent.Move(push);
+        }
+
+        // Interrompe a animação de ataque
+        moveAnimPlaying = false;
+        ResumeMoveAnim();
     }
 
     /// <summary>

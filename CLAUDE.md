@@ -34,6 +34,14 @@ no final do jogo, armas modernas. Até 4 jogadores, com um deles como host.
 - **Ainda com autoridade no host:** as explosões (por raio) e as granadas que ressaltam.
 - Colliders não viajam pela rede. Identificam-se por `NetworkObjectReference` mais o nome do collider ou do osso.
 
+## Combate corpo a corpo
+- **Ataque pesado:** segurar o botão esquerdo mais de `heavyHoldTime` e largar. Mais dano e alcance, varre vários alvos e atordoa, mas é mais lento. Com o pesado ligado, o ataque normal sai ao largar o botão. O pedido de hit leva a flag `heavy`. Uma arma com `holdToAttack` ligado não tem ataque pesado (segurar já repete o golpe).
+- **Bloquear e parry:** segurar o botão direito. O bloqueio é avaliado no PC do jogador atacado (`PlayerHealth.EvaluateIncomingMelee` → `WeaponMelee.EvaluateBlock`) e segue com a confirmação do golpe. O parry atordoa o zombie (`ZombieAI.OnParried`) e deixa o camelo vulnerável. A charge do camelo não se bloqueia. O parry tem cooldown (`parryCooldown`).
+- **Empurrão:** tecla V, com qualquer arma (`Weapon.DoShove`). Atordoa e empurra os zombies à frente. Os camelos ignoram-no.
+- **Cooldowns do empurrão e do parry:** são do jogador (`WeaponManager.Cooldowns`), não da arma, para trocar de arma não os repor.
+- **Atordoar:** `ZombieAI.ServerStun(segundos, empurrão)`, só no servidor.
+- **Poses sem animações:** carregar e bloquear mexem um `PosePivot` criado por código por cima do modelo da arma, para nunca lutarem com as animações.
+
 ## Convenções
 - RPCs com o atributo universal `[Rpc(SendTo.X)]`, e o nome do método tem de acabar em `Rpc`.
 - Num RPC enviado ao servidor por um cliente, valida sempre o remetente (`rpcParams.Receive.SenderClientId`).
