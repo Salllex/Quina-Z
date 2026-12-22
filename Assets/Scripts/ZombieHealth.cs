@@ -89,6 +89,17 @@ public class ZombieHealth : NetworkBehaviour, IDamageable
         SetupLayers();
     }
 
+    /// <summary>
+    /// Só no servidor, logo depois de criar o zombie: multiplica a vida máxima (escala por ronda do ZombieSpawner).
+    /// Atualiza também maxHealth, para quem usa frações da vida (ex.: a raiva do CamelAI) continuar certo.
+    /// </summary>
+    public void ApplyHealthMultiplier(float multiplier)
+    {
+        if (multiplier <= 0f) return;
+        maxHealth *= multiplier;
+        CurrentHealth = maxHealth;
+    }
+
     private void SetupLayers()
     {
         int hitboxLayer = GetLayer(hitboxLayerName);
