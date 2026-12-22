@@ -59,7 +59,7 @@ public class WeaponMelee : Weapon
     private bool charging;
     private float chargeStartedAt;
     public bool IsBlocking { get; private set; }
-    private float blockStartedAt;
+    private float parryUntil;   // até quando este bloqueio ainda conta como parry
     private PlayerHealth ownerHealth;
 
     // Poses
@@ -125,7 +125,8 @@ public class WeaponMelee : Weapon
         }
 
         // ---- Com ataque pesado: carregar começa a "carregar", largar decide normal ou pesado
-        if (mouse.leftButton.wasPressedThisFrame)
+        // (isPressed e não wasPressed: quem já está a segurar quando o golpe anterior acaba começa logo a carregar)
+        if (!charging && mouse.leftButton.isPressed)
         {
             charging = true;
             chargeStartedAt = Time.time;
@@ -138,11 +139,24 @@ public class WeaponMelee : Weapon
         }
     }
 
+    // Menu ou chat aberto: baixa a guarda e cancela o golpe que estava a carregar
+    protected override void OnInputBlocked()
+    {
+        charging = false;
+        if (IsBlocking) StopBlocking();
+    }
+
     // ---------------------------------------------------------------- Bloquear e parry (dono)
     private void StartBlocking()
     {
         IsBlocking = true;
-        blockStartedAt = Time.time;
+
+        // Só há parry se o cooldown já passou: clicar sem parar no botão direito não o mantém sempre ativo
+        CombatCooldowns cd = Cooldowns;
+        bool canParry = Time.time >= cd.nextParryTime;
+        parryUntil = canParry ? Time.time + data.parryWindow : -1f;
+        if (canParry) cd.nextParryTime = Time.time + data.parryCooldown;
+
         if (ownerHealth == null) ownerHealth = GetComponentInParent<PlayerHealth>(true);
         if (ownerHealth != null) ownerHealth.ActiveBlocker = this;
     }
@@ -155,7 +169,8 @@ public class WeaponMelee : Weapon
 
     /// <summary>
     /// No dono: um golpe vem de 'attackerPos'. Bloqueia se vier da frente; se o bloqueio começou há menos
-    /// de parryWindow segundos, é um parry (dano 0). Chamado por PlayerHealth.EvaluateIncomingMelee.
+    /// de parryWindow segundos (e o parry não estava em cooldown), é um parry (dano 0).
+    /// Chamado por PlayerHealth.EvaluateIncomingMelee.
     /// </summary>
     public void EvaluateBlock(Vector3 attackerPos, out float damageMultiplier, out bool parried)
     {
@@ -168,7 +183,7 @@ public class WeaponMelee : Weapon
         if (forward.sqrMagnitude < 0.0001f || toAttacker.sqrMagnitude < 0.0001f) return;
         if (Vector3.Angle(forward, toAttacker) > data.blockAngle * 0.5f) return; // veio de lado ou de trás
 
-        if (Time.time - blockStartedAt <= data.parryWindow)
+        if (Time.time <= parryUntil)
         {
             parried = true;
             damageMultiplier = 0f;
@@ -338,7 +353,8 @@ public class WeaponMelee : Weapon
 
         ReportHit(target, hit, dir, swingId, heavy);
 
-        if (data.stopSwingOnHit) StopSwing();
+        // O golpe pesado varre vários alvos: só uma parede o para (acima)
+        if (data.stopSwingOnHit && !heavy) StopSwing();
     }
 
     /// <summary>Envia o hit ao servidor (ou aplica-o já, se este PC for o servidor).</summary>

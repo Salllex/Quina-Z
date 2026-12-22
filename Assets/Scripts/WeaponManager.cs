@@ -30,6 +30,10 @@ public class WeaponManager : NetworkBehaviour
     // Using NetworkVariable so late-joiners instantly see the correct weapon
     public NetworkVariable<int> activeSlotIndex = new NetworkVariable<int>(0);
     private Weapon[] inventory = new Weapon[3];
+
+    /// <summary>Cooldowns do empurrão e do parry. São do jogador, não da arma: trocar de arma não os repõe.</summary>
+    public readonly CombatCooldowns Cooldowns = new CombatCooldowns();
+
     public void RefreshVisuals() => UpdateVisuals(activeSlotIndex.Value); 
     public int ActiveSlot => activeSlotIndex.Value;
 

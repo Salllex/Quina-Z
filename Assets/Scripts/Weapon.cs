@@ -8,6 +8,23 @@ using System.Linq;
 using System.Reflection;
 
 /// <summary>
+/// Cooldowns de combate partilhados por todas as armas de um jogador (guardados no WeaponManager).
+/// Se vivessem em cada arma, trocar de arma dava logo outro empurrão ou outro parry.
+/// </summary>
+public class CombatCooldowns
+{
+    // No dono
+    public float nextShoveTime;
+    public int shoveCounter;
+    public float nextParryTime;
+
+    // Só no servidor: validação dos empurrões reportados
+    public int serverShoveId = -1;
+    public float serverNextShoveTime;
+    public int serverShoveTargets;
+}
+
+/// <summary>
 /// Base class for every weapon. Don't add this directly, add one of:
 ///   Firearm, MeleeWeapon, ProjectileWeapon
 ///
@@ -154,6 +171,18 @@ public abstract class Weapon : NetworkBehaviour
 
     public void SetOwnerPerks(PlayerPerks perks) => ownerPerks = perks;
 
+    // Cooldowns do jogador dono da arma. Sem WeaponManager (arma solta numa cena de teste) usa uns só desta arma.
+    private WeaponManager ownerManager;
+    private CombatCooldowns looseCooldowns;
+    protected CombatCooldowns Cooldowns
+    {
+        get
+        {
+            if (ownerManager == null) ownerManager = GetComponentInParent<WeaponManager>(true);
+            return ownerManager != null ? ownerManager.Cooldowns : (looseCooldowns ??= new CombatCooldowns());
+        }
+    }
+
     // ---------------------------------------------------------------- Lifecycle
     private int effectiveHitMask;
     /// <summary>hitMask without 'Ignore Raycast' and without the layers in alwaysIgnoreLayers. Use this for every cast.</summary>
@@ -212,12 +241,16 @@ public abstract class Weapon : NetworkBehaviour
     {
         if (BaseData == null || aimOrigin == null) return;
         if (IsSpawned && !IsOwner) return; // only the owning player controls this weapon
-        if (PerkMenu.IsOpen || PauseMenu.IsOpen || ChatBox.IsTyping) return; // menu de perks / menu ESC aberto: nada de disparar
+        if (PerkMenu.IsOpen || PauseMenu.IsOpen || ChatBox.IsTyping) // menu de perks / menu ESC / chat aberto: nada de disparar
+        {
+            OnInputBlocked();
+            return;
+        }
         SyncEmptyParameter();
 
         var keyboard = Keyboard.current;
         if (shoveEnabled && keyboard != null && keyboard[shoveKey].wasPressedThisFrame && !IsBusy
-            && Time.time >= nextShoveTime)
+            && Time.time >= Cooldowns.nextShoveTime)
         {
             DoShove();
             return;
@@ -227,21 +260,16 @@ public abstract class Weapon : NetworkBehaviour
     }
 
     // ---------------------------------------------------------------- Empurrão
-    private float nextShoveTime;
-    private int shoveCounter;
-    private int serverShoveId = -1;
-    private float serverNextShoveTime;
-    private int serverShoveTargets;
     private static readonly Collider[] shoveBuffer = new Collider[64];
     private readonly HashSet<ZombieAI> shoveFound = new HashSet<ZombieAI>();
 
     /// <summary>No dono: encontra os zombies à frente (como este jogador os vê) e pede ao servidor para os empurrar.</summary>
     private void DoShove()
     {
-        nextShoveTime = Time.time + shoveCooldown;
+        Cooldowns.nextShoveTime = Time.time + shoveCooldown;
         if (audioSource != null && shoveSound != null) audioSource.PlayOneShot(shoveSound);
 
-        int shoveId = ++shoveCounter;
+        int shoveId = ++Cooldowns.shoveCounter;
         Vector3 origin = aimOrigin.position;
         Vector3 forward = aimOrigin.forward; forward.y = 0f;
 
@@ -277,14 +305,15 @@ public abstract class Weapon : NetworkBehaviour
     private void ServerShove(ZombieAI ai, int shoveId)
     {
         // Cada empurrão pode apanhar vários zombies, mas não há empurrões mais depressa do que o cooldown (com folga)
-        if (shoveId != serverShoveId)
+        CombatCooldowns cd = Cooldowns;
+        if (shoveId != cd.serverShoveId)
         {
-            if (shoveId < serverShoveId || Time.time < serverNextShoveTime) return;
-            serverShoveId = shoveId;
-            serverNextShoveTime = Time.time + shoveCooldown * 0.5f;
-            serverShoveTargets = 0;
+            if (shoveId < cd.serverShoveId || Time.time < cd.serverNextShoveTime) return;
+            cd.serverShoveId = shoveId;
+            cd.serverNextShoveTime = Time.time + shoveCooldown * 0.5f;
+            cd.serverShoveTargets = 0;
         }
-        if (++serverShoveTargets > 8) return;
+        if (++cd.serverShoveTargets > 8) return;
 
         Vector3 away = ai.transform.position - AttackerPosition; away.y = 0f;
         if (away.magnitude > shoveRange + 3f) return; // folga para o atraso da rede
@@ -313,6 +342,12 @@ public abstract class Weapon : NetworkBehaviour
 
     /// <summary>Per-frame logic (input, spread, recoil...) implemented by each weapon type.</summary>
     protected abstract void Tick();
+
+    /// <summary>
+    /// Chamado no dono, em cada frame, enquanto um menu ou o chat está aberto (o Tick não corre). Serve para as
+    /// subclasses largarem o que dependia de um botão carregado, porque não vão ver o botão a ser largado.
+    /// </summary>
+    protected virtual void OnInputBlocked() { }
 
     /// <summary>Called when equipped and unequipped, so subclasses can clear their own flags.</summary>
     protected virtual void ResetState() { }
